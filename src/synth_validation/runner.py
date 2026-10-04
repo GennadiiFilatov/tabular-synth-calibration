@@ -210,9 +210,8 @@ class ExperimentRunner:
             if method in registry:
                 continue
 
-            if method == "alignment":
-                # Reuse the already-constructed constrained-QP calibrator so we
-                # don't silently create a second, differently-configured copy.
+            if method in {"alignment", "constrained"}:
+                # Preserve both public names as aliases for the same baseline.
                 registry[method] = self.calibrator
 
             elif method == "bpr":
