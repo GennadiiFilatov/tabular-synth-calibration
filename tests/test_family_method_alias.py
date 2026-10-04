@@ -10,7 +10,10 @@ from synth_validation.family_composition import run_family_composition_experimen
 
 
 class _RunnerStub:
-    model_selector = SimpleNamespace(FAMILIES=())
+    model_selector = SimpleNamespace(
+        FAMILIES=(),
+        get_model_architectures=lambda: [],
+    )
     pool_config = SimpleNamespace(M_calibration=1)
 
     @staticmethod
