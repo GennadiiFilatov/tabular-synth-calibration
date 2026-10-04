@@ -12,12 +12,13 @@ disjoint architecture universes ``U_eval`` and ``U_cal``. Each fold draws
     varies ``M_calibration``.
 
 Both functions reuse an already-configured ``ExperimentRunner`` and share one
-synthetic draw across regimes within a fold. Methods using the calibration-
-model loss matrix ("alignment", its "constrained" alias, and "bpr") are
-supported here.
+synthetic draw across regimes within a fold. Family runs compare model-loss
+methods (alignment/constrained, bpr, and KMM-alignment) with covariate-only
+density/KMM controls, which are fitted once per fold.
 """
 
 import warnings
+import hashlib
 import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -34,6 +35,8 @@ from .utils import CV_RANDOM_STATE, RANDOM_SEED
 _MODEL_LOSS_BASED_METHODS = (
     "alignment", "constrained", "bpr", "kmm_alignment_sum", "kmm_alignment_joint",
 )
+_COVARIATE_ONLY_METHODS = ("density", "kmm")
+_FAMILY_EXPERIMENT_METHODS = (*_MODEL_LOSS_BASED_METHODS, *_COVARIATE_ONLY_METHODS)
 
 
 def _regime_seed(base_seed: int, fold_idx: int, regime_name: str) -> int:
@@ -113,7 +116,7 @@ def _run_regimes(
     n_folds: int,
     synth_size_multiplier: float,
     calib_test_ratio: float,
-    calibration_method: str,
+    calibration_methods: Sequence[str],
     random_state: int,
 ) -> pd.DataFrame:
     """Shared k-fold engine behind both public experiment functions.
@@ -123,12 +126,17 @@ def _run_regimes(
     H_cal are selected from separate architecture universes and validated
     before any architecture is trained.
     """
-    if calibration_method not in _MODEL_LOSS_BASED_METHODS:
+    calibration_methods = list(dict.fromkeys(calibration_methods))
+    if not calibration_methods:
+        raise ValueError("At least one calibration method is required.")
+    unknown_methods = set(calibration_methods) - set(_FAMILY_EXPERIMENT_METHODS)
+    if unknown_methods:
         raise ValueError(
-            f"calibration_method must be one of {_MODEL_LOSS_BASED_METHODS} "
-            "(density/kmm calibrate on covariates only and do not depend on "
-            "the model-family composition of H_cal)."
+            f"Unknown family-experiment method(s) {sorted(unknown_methods)}. "
+            f"Supported methods: {list(_FAMILY_EXPERIMENT_METHODS)}."
         )
+    model_loss_methods = [method for method in calibration_methods if method in _MODEL_LOSS_BASED_METHODS]
+    covariate_methods = [method for method in calibration_methods if method in _COVARIATE_ONLY_METHODS]
 
     family_universe = runner.model_selector.FAMILIES
     u_eval, u_cal = runner._get_architecture_universes()
@@ -190,8 +198,7 @@ def _run_regimes(
         kfold = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)
         fold_iterator = list(kfold.split(X_full))
 
-    calibrator_registry = runner._init_calibration_registry([calibration_method])
-    calibrator = calibrator_registry[calibration_method]
+    calibrator_registry = runner._init_calibration_registry(calibration_methods)
 
     rows: List[Dict[str, Any]] = []
 
@@ -230,6 +237,11 @@ def _run_regimes(
         n_synth = int(len(X_test_proc) * synth_size_multiplier)
         X_synth, y_synth = fold_generator.generate(n_samples=n_synth)
         y_synth = y_synth.astype(int) if runner.task_type == "classification" else y_synth.astype(float)
+        draw_hash = hashlib.sha256()
+        draw_hash.update(f"{runner.dataset_name}:{runner.synth_method}:{random_state}:{fold_idx}".encode())
+        draw_hash.update(pd.util.hash_pandas_object(X_synth, index=True).values.tobytes())
+        draw_hash.update(pd.util.hash_pandas_object(pd.Series(y_synth), index=True).values.tobytes())
+        synthetic_draw_id = draw_hash.hexdigest()
 
         # Cache trained models per architecture/role within this fold, since the
         # same architecture can appear in H_cal for one regime and H_eval for
@@ -251,6 +263,17 @@ def _run_regimes(
                 cache[key] = runner._train_pool_model(config, X, y, role, fold_idx, role_seed)
             return cache[key]
 
+        for method in covariate_methods:
+            runner._fit_calibrator_for_method(
+                method=method,
+                calibrator=calibrator_registry[method],
+                calibration_models=[],
+                X_synth=X_synth,
+                y_synth=y_synth,
+                X_real_val=X_test_calib,
+                y_real_val=y_test_calib,
+            )
+
         for regime_name, regime in valid_regimes.items():
             m_cal = regime["M_calibration"]
             seed_name = regime.get("pool_seed_name", regime_name)
@@ -264,114 +287,121 @@ def _run_regimes(
             h_cal_models = [
                 _get_trained(cfg, X_train_calib, y_train_calib, calib_model_cache, "calibration", pool_seed)
                 for cfg in h_cal_architectures
-            ]
+            ] if model_loss_methods else []
 
-            runner._fit_calibrator_for_method(
-                method=calibration_method,
-                calibrator=calibrator,
-                calibration_models=h_cal_models,
-                X_synth=X_synth,
-                y_synth=y_synth,
-                X_real_val=X_test_calib,
-                y_real_val=y_test_calib,
-            )
+            for method in model_loss_methods:
+                runner._fit_calibrator_for_method(
+                    method=method,
+                    calibrator=calibrator_registry[method],
+                    calibration_models=h_cal_models,
+                    X_synth=X_synth,
+                    y_synth=y_synth,
+                    X_real_val=X_test_calib,
+                    y_real_val=y_test_calib,
+                )
 
             h_eval_models = [
                 _get_trained(cfg, X_train_fold_proc, y_train_fold_proc, eval_model_cache, "evaluation", pool_meta["eval_pool_seed"])
                 for cfg in h_eval_architectures
             ]
 
-            real_losses, synth_losses, calib_losses = [], [], []
+            real_losses, synth_losses = [], []
             for model in h_eval_models:
                 real_losses.append(runner.model_selector.evaluate_model(model, X_test_proc, y_test_proc)["loss"])
                 synth_losses.append(runner.model_selector.evaluate_model(model, X_synth, y_synth)["loss"])
-                calib_losses.append(calibrator.evaluate_calibrated_loss(model, X_synth, y_synth))
 
             real_losses = np.asarray(real_losses, dtype=float)
             synth_losses = np.asarray(synth_losses, dtype=float)
-            calib_losses = np.asarray(calib_losses, dtype=float)
-
             uncalib_rho, _ = runner.ci_estimator.compute_spearman(real_losses, synth_losses)
-            calib_rho, _ = runner.ci_estimator.compute_spearman(real_losses, calib_losses)
-
-            weights = np.asarray(calibrator.compute_weights_for_samples(y_synth), dtype=float)
-
-            reg_w = EvaluationMetrics.reg_at_1(real_losses, calib_losses)
             reg_u = EvaluationMetrics.reg_at_1(real_losses, synth_losses)
-            excess = EvaluationMetrics.excess_harm_gain(reg_w, reg_u)
-
-            loss_matrix = getattr(calibrator, "loss_matrix", None)
-            hcal_real_losses = getattr(calibrator, "real_losses", None)
-            if loss_matrix is not None and hcal_real_losses is not None:
-                kappa = EvaluationMetrics.condition_number(loss_matrix)
-                rho_cal = EvaluationMetrics.calibration_spearman_correlation(
-                    loss_matrix.mean(axis=0), hcal_real_losses
-                )["correlation"]
-            else:
-                kappa, rho_cal = np.nan, np.nan
-
-            family_slices = runner._family_metric_slices(
-                h_eval_architectures,
-                (
-                    set(family_universe)
-                    if regime["pool_regime"] == "random_mixed"
-                    else {architecture.family for architecture in h_cal_architectures}
-                ),
-                real_losses,
-                synth_losses,
-                calib_losses,
+            calibration_families = (
+                set(family_universe)
+                if regime["pool_regime"] == "random_mixed"
+                else {architecture.family for architecture in h_cal_architectures}
             )
+            for method in calibration_methods:
+                calibrator = calibrator_registry[method]
+                calib_losses = np.asarray([
+                    calibrator.evaluate_calibrated_loss(model, X_synth, y_synth)
+                    for model in h_eval_models
+                ], dtype=float)
+                calib_rho, _ = runner.ci_estimator.compute_spearman(real_losses, calib_losses)
+                weights = np.asarray(calibrator.compute_weights_for_samples(y_synth), dtype=float)
+                reg_w = EvaluationMetrics.reg_at_1(real_losses, calib_losses)
+                excess = EvaluationMetrics.excess_harm_gain(reg_w, reg_u)
 
-            rows.append({
-                "regime": regime["pool_regime"],
-                "composition_name": regime_name,
-                "families": ",".join(regime["families"]),
-                "fold": fold_idx + 1,
-                "M_calibration": m_cal,
-                "n_h_cal_pool": regime["n_h_cal_pool"],
-                "n_h_eval": len(h_eval_architectures),
-                "h_eval_ids": pool_meta["h_eval_ids"],
-                "h_cal_ids": pool_meta["h_cal_ids"],
-                "trained_architecture_ids": sorted(set(pool_meta["h_eval_ids"]) | set(pool_meta["h_cal_ids"])),
-                "excluded_family": pool_meta["excluded_family"],
-                "eval_pool_seed": pool_meta["eval_pool_seed"],
-                "cal_seed": pool_meta["cal_seed"],
-                "cv_seed": random_state,
-                "calibration_split_seed": random_state + fold_idx,
-                "architecture_universe_seed": pool_meta.get("architecture_universe_seed", RANDOM_SEED),
-                "global_random_seed": RANDOM_SEED,
-                "eval_training_seeds": {
-                    architecture.stable_id: runner._pool_model_seed(
-                        architecture, "evaluation", fold_idx, runner.pool_config.eval_pool_seed
-                    )
-                    for architecture in h_eval_architectures
-                },
-                "cal_training_seeds": {
-                    architecture.stable_id: runner._pool_model_seed(
-                        architecture, "calibration", fold_idx, pool_seed
-                    )
-                    for architecture in h_cal_architectures
-                },
-                "pool_seed": pool_seed,
-                "family_metrics": family_slices,
-                "heldout_uncalibrated_spearman": family_slices["heldout"]["uncalibrated_spearman"],
-                "heldout_calibrated_spearman": family_slices["heldout"]["calibrated_spearman"],
-                "seen_uncalibrated_spearman": family_slices["seen"]["uncalibrated_spearman"],
-                "seen_calibrated_spearman": family_slices["seen"]["calibrated_spearman"],
-                "calibration_method": calibration_method,
-                "uncalibrated_spearman": uncalib_rho,
-                "calibrated_spearman": calib_rho,
-                "Reg@1_w": reg_w,
-                "Reg@1_u": reg_u,
-                "NormReg@1": EvaluationMetrics.norm_reg_at_1(real_losses, calib_losses, synth_losses),
-                "ExcessHarm": excess["excess_harm"],
-                "Gain": excess["gain"],
-                "ESS": EvaluationMetrics.effective_sample_size(weights),
-                "w_max": EvaluationMetrics.weight_max(weights),
-                "weight_entropy": EvaluationMetrics.weight_entropy(weights),
-                "condition_number": kappa,
-                "rho_cal": rho_cal,
-            })
+                loss_matrix = getattr(calibrator, "loss_matrix", None)
+                hcal_real_losses = getattr(calibrator, "real_losses", None)
+                if loss_matrix is not None and hcal_real_losses is not None:
+                    kappa = EvaluationMetrics.condition_number(loss_matrix)
+                    rho_cal = EvaluationMetrics.calibration_spearman_correlation(
+                        loss_matrix.mean(axis=0), hcal_real_losses
+                    )["correlation"]
+                else:
+                    kappa, rho_cal = np.nan, np.nan
+
+                family_slices = runner._family_metric_slices(
+                    h_eval_architectures,
+                    calibration_families,
+                    real_losses,
+                    synth_losses,
+                    calib_losses,
+                )
+                trained_ids = set(pool_meta["h_eval_ids"])
+                if model_loss_methods:
+                    trained_ids.update(pool_meta["h_cal_ids"])
+
+                rows.append({
+                    "regime": regime["pool_regime"],
+                    "composition_name": regime_name,
+                    "families": ",".join(regime["families"]),
+                    "fold": fold_idx + 1,
+                    "M_calibration": m_cal,
+                    "n_h_cal_pool": regime["n_h_cal_pool"],
+                    "n_h_eval": len(h_eval_architectures),
+                    "h_eval_ids": pool_meta["h_eval_ids"],
+                    "h_cal_ids": pool_meta["h_cal_ids"],
+                    "trained_architecture_ids": sorted(trained_ids),
+                    "excluded_family": pool_meta["excluded_family"],
+                    "eval_pool_seed": pool_meta["eval_pool_seed"],
+                    "cal_seed": pool_meta["cal_seed"],
+                    "cv_seed": random_state,
+                    "calibration_split_seed": random_state + fold_idx,
+                    "architecture_universe_seed": pool_meta.get("architecture_universe_seed", RANDOM_SEED),
+                    "global_random_seed": RANDOM_SEED,
+                    "eval_training_seeds": {
+                        architecture.stable_id: runner._pool_model_seed(
+                            architecture, "evaluation", fold_idx, runner.pool_config.eval_pool_seed
+                        )
+                        for architecture in h_eval_architectures
+                    },
+                    "cal_training_seeds": {
+                        architecture.stable_id: runner._pool_model_seed(
+                            architecture, "calibration", fold_idx, pool_seed
+                        )
+                        for architecture in h_cal_architectures
+                    } if model_loss_methods else {},
+                    "pool_seed": pool_seed,
+                    "synthetic_draw_id": synthetic_draw_id,
+                    "family_metrics": family_slices,
+                    "heldout_uncalibrated_spearman": family_slices["heldout"]["uncalibrated_spearman"],
+                    "heldout_calibrated_spearman": family_slices["heldout"]["calibrated_spearman"],
+                    "seen_uncalibrated_spearman": family_slices["seen"]["uncalibrated_spearman"],
+                    "seen_calibrated_spearman": family_slices["seen"]["calibrated_spearman"],
+                    "calibration_method": method,
+                    "uncalibrated_spearman": uncalib_rho,
+                    "calibrated_spearman": calib_rho,
+                    "Reg@1_w": reg_w,
+                    "Reg@1_u": reg_u,
+                    "NormReg@1": EvaluationMetrics.norm_reg_at_1(real_losses, calib_losses, synth_losses),
+                    "ExcessHarm": excess["excess_harm"],
+                    "Gain": excess["gain"],
+                    "ESS": EvaluationMetrics.effective_sample_size(weights),
+                    "w_max": EvaluationMetrics.weight_max(weights),
+                    "weight_entropy": EvaluationMetrics.weight_entropy(weights),
+                    "condition_number": kappa,
+                    "rho_cal": rho_cal,
+                })
 
             if runner.verbose:
                 selected_ids = set(pool_meta["h_eval_ids"]) | set(pool_meta["h_cal_ids"])
@@ -384,10 +414,7 @@ def _run_regimes(
                     for family in family_universe
                 }
                 print(f"   trained by family={trained_by_family}; skipped by family={skipped_by_family}")
-                print(
-                    f"   [{regime_name}] families={regime['families']} M_cal={m_cal} "
-                    f"calibrated_rho={calib_rho:.3f} (uncalibrated={uncalib_rho:.3f})"
-                )
+                print(f"   [{regime_name}] methods={calibration_methods} M_cal={m_cal}")
 
     return pd.DataFrame(rows)
 
@@ -399,8 +426,9 @@ def run_family_composition_experiment(
     n_folds: int = 5,
     synth_size_multiplier: float = 1.0,
     calib_test_ratio: float = 0.2,
-    calibration_method: str = "alignment",
+    calibration_method: Optional[str] = None,
     random_state: int = CV_RANDOM_STATE,
+    calibration_methods: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Measure how the family composition of H_cal affects calibration quality.
 
@@ -421,14 +449,14 @@ def run_family_composition_experiment(
             to the fold's held-out test size.
         calib_test_ratio: Fraction of fold-train data held out for fitting
             the calibrator against real losses.
-        calibration_method: One of "alignment", "constrained" (alias), or "bpr" (methods that use a
-            per-model loss matrix over H_cal; "density"/"kmm" are covariate-
-            only and thus insensitive to H_cal's family composition).
+        calibration_method: Backward-compatible single-method selector.
+        calibration_methods: Methods evaluated on the same fold split and
+            synthetic draw. When supplied, do not also pass calibration_method.
         random_state: Base seed for folds and calibration data splits.
             Architecture-pool seeds are controlled by ``runner.pool_config``.
 
     Returns:
-        A tidy DataFrame with one row per (regime, fold), including
+        A tidy DataFrame with one row per (method, regime, fold), including
         calibrated/uncalibrated Spearman correlation, NormReg@1, ExcessHarm/
         Gain, and the WP3 deployment diagnostics (ESS, w_max, weight_entropy,
         condition_number, rho_cal).
@@ -457,13 +485,23 @@ def run_family_composition_experiment(
         for name, families in compositions.items()
     }
 
+    if calibration_methods is not None and calibration_method is not None:
+        raise ValueError("Pass calibration_methods or calibration_method, not both.")
+    methods = (
+        list(dict.fromkeys(calibration_methods))
+        if calibration_methods is not None
+        else [calibration_method or "alignment"]
+    )
+    if not methods:
+        raise ValueError("calibration_methods must contain at least one method.")
+
     return _run_regimes(
         runner=runner,
         regimes=regimes,
         n_folds=n_folds,
         synth_size_multiplier=synth_size_multiplier,
         calib_test_ratio=calib_test_ratio,
-        calibration_method=calibration_method,
+        calibration_methods=methods,
         random_state=random_state,
     )
 
@@ -498,7 +536,7 @@ def run_mcal_sweep_experiment(
             to the fold's held-out test size.
         calib_test_ratio: Fraction of fold-train data held out for fitting
             the calibrator against real losses.
-        calibration_method: One of "alignment", "constrained" (alias), or "bpr".
+        calibration_method: One method to fit for every sweep value.
         random_state: Base random seed.
 
     Returns:
@@ -527,6 +565,6 @@ def run_mcal_sweep_experiment(
         n_folds=n_folds,
         synth_size_multiplier=synth_size_multiplier,
         calib_test_ratio=calib_test_ratio,
-        calibration_method=calibration_method,
+        calibration_methods=[calibration_method],
         random_state=random_state,
     )

@@ -76,6 +76,7 @@ class _FakeRunner:
         self.model_selector = _FakeModelSelector(per_family=per_family)
         self.verbose = False
         self.dataset_name = "fake_dataset"
+        self.synth_method = "fake_generator"
         self.pool_config = PoolConfig(
             family_pool_size=per_family, n_eval=4, M_calibration=2
         )
@@ -161,16 +162,26 @@ class _LifecycleRunner(_FakeRunner):
         self.dataset_name = "tiny"
         self._best_hyperparams = None
         self.trained_ids = []
+        self.fit_records = []
+        self.generator_calls = 0
 
     def _init_calibration_registry(self, methods):
-        return {"alignment": self.calibrator}
+        return {
+            method: self.calibrator if method == "alignment" else _LifecycleCalibrator()
+            for method in methods
+        }
 
-    @staticmethod
-    def _fit_calibrator_for_method(**kwargs):
-        return None
+    def _fit_calibrator_for_method(self, **kwargs):
+        self.fit_records.append({
+            "method": kwargs["method"],
+            "X_synth_id": id(kwargs["X_synth"]),
+            "y_synth_id": id(kwargs["y_synth"]),
+            "X_real_id": id(kwargs["X_real_val"]),
+            "model_ids": tuple(model.stable_id for model in kwargs["calibration_models"]),
+        })
 
-    @staticmethod
-    def _train_generative_model_for_fold(*args, **kwargs):
+    def _train_generative_model_for_fold(self, *args, **kwargs):
+        self.generator_calls += 1
         return _LifecycleGenerator()
 
     def _train_pool_model(self, config, X, y, role, fold_idx, seed_override=None):
@@ -411,6 +422,69 @@ def test_family_rows_use_canonical_regime_names():
     )
     assert set(result["regime"]) == {"lofo_cal(linear)"}
     assert set(result["composition_name"]) == {"lofo_linear"}
+
+
+def test_family_experiment_keeps_legacy_single_method_keyword():
+    result = run_family_composition_experiment(
+        _LifecycleRunner(),
+        compositions={"random_mixed": list(FAMILIES)},
+        M_calibration=2,
+        n_folds=2,
+        calibration_method="alignment",
+    )
+    assert set(result["calibration_method"]) == {"alignment"}
+
+
+def test_six_family_methods_share_draw_and_pools_and_fit_controls_once_per_fold():
+    runner = _LifecycleRunner()
+    methods = [
+        "alignment", "bpr", "kmm", "density",
+        "kmm_alignment_sum", "kmm_alignment_joint",
+    ]
+    compositions = {
+        "random_mixed": list(FAMILIES),
+        "lofo_linear": [family for family in FAMILIES if family != "linear"],
+    }
+
+    result = run_family_composition_experiment(
+        runner,
+        compositions=compositions,
+        M_calibration=2,
+        n_folds=2,
+        calibration_methods=methods,
+    )
+
+    assert len(result) == 2 * len(compositions) * len(methods)
+    assert set(result["calibration_method"]) == set(methods)
+    assert runner.generator_calls == 2
+    assert result.groupby("fold")["synthetic_draw_id"].nunique().eq(1).all()
+    assert result.groupby(["fold", "regime"])["synthetic_draw_id"].nunique().eq(1).all()
+    shared_seed_columns = [
+        "eval_pool_seed", "cal_seed", "cv_seed", "calibration_split_seed",
+        "architecture_universe_seed", "global_random_seed", "pool_seed",
+    ]
+    assert result.groupby(["fold", "regime"])[shared_seed_columns].nunique().eq(1).all().all()
+    for _, fold_regime_rows in result.groupby(["fold", "regime"]):
+        assert len({tuple(ids) for ids in fold_regime_rows["h_eval_ids"]}) == 1
+        assert len({tuple(ids) for ids in fold_regime_rows["h_cal_ids"]}) == 1
+
+    for fold_records in pd.DataFrame(runner.fit_records).groupby("X_synth_id"):
+        assert fold_records[1]["X_real_id"].nunique() == 1
+        assert fold_records[1]["y_synth_id"].nunique() == 1
+
+    controls = [record for record in runner.fit_records if record["method"] in {"density", "kmm"}]
+    assert sum(record["method"] == "density" for record in controls) == 2
+    assert sum(record["method"] == "kmm" for record in controls) == 2
+
+    model_methods = {"alignment", "bpr", "kmm_alignment_sum", "kmm_alignment_joint"}
+    model_fit_groups = {}
+    for record in runner.fit_records:
+        if record["method"] in model_methods:
+            model_fit_groups.setdefault(
+                (record["X_synth_id"], record["model_ids"]), set()
+            ).add(record["method"])
+    assert len(model_fit_groups) == 4
+    assert all(fitted_methods == model_methods for fitted_methods in model_fit_groups.values())
 
 
 def test_standard_runner_paths_reject_multiple_pool_regimes():
