@@ -12,7 +12,17 @@ from .models import ModelSelectionFramework, ModelConfig
 from .metrics import EvaluationMetrics
 from .confidence import ConfidenceIntervalEstimator
 from .runner import ExperimentRunner
-from .calibrator import SyntheticDataCalibrator
+from .calibrator import (
+    KMMAlignmentCalibrator,
+    KMMAlignmentConfig,
+    SyntheticBPRCalibrator,
+    SyntheticDataCalibrator,
+    SyntheticKMMCalibration,
+    build_kernel_terms,
+    centering_matrix,
+    prepare_data,
+    solve_kmm_alignment,
+)
 from .shap_analizer import SHAPWeightsAnalyzer
 from .family_composition import run_family_composition_experiment, run_mcal_sweep_experiment
 from .pooling import PoolConfig, assert_disjoint_pools, assert_disjoint_universes, build_pools
@@ -31,6 +41,8 @@ __all__ = [
     'ModelSelectionFramework',
     'ModelConfig',
     'SyntheticDataCalibrator',
+    'KMMAlignmentCalibrator',
+    'KMMAlignmentConfig',
     'DualSHAPAnalyzer',
     'EvaluationMetrics',
     'ConfidenceIntervalEstimator',

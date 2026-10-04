@@ -1,3 +1,8 @@
+import logging
+import math
+from dataclasses import dataclass, fields, replace
+from typing import Mapping, Union
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -6,8 +11,10 @@ from scipy.optimize import minimize, Bounds
 import cvxpy as cp
 from cvxopt import matrix, solvers
 from xgboost import XGBClassifier
+from .kernel_registry import KernelSpec, make_kernel, resolve_bandwidth
 
 MAX_LOG_LOSS = 5.0
+logger = logging.getLogger(__name__)
 
 class SyntheticDataCalibrator:
     """
@@ -938,6 +945,383 @@ class SyntheticDensityCalibration:
             raise ValueError("Calibrator not fitted. Call fit() first.")
         sample_losses = self._compute_sample_losses(model, X_synth, y_synth)
         return float(sample_losses @ self.weights)
+
+    def compute_weights_for_samples(self, y_synth: Optional[pd.Series] = None) -> np.ndarray:
+        if not self.fitted or self.weights is None:
+            raise ValueError("Calibrator not fitted. Call fit() first.")
+        return self.weights.copy()
+
+
+VARIANTS = ("sum", "joint")
+SOLVER = "CLARABEL"
+_ALIGN_SCALES = ("none", "free_gamma")
+_JOINT_KERNELS = ("product", "concat")
+
+
+@dataclass(frozen=True)
+class KMMAlignmentConfig:
+    """Hyperparameters for the KMM-alignment calibrator."""
+
+    alpha_x: float = 1.0
+    alpha_y: float = 1.0
+    alpha_z: float = 1.0
+    rho: float = 1.0
+    lam_uniform: float = 0.1
+    kernel_x: KernelSpec = "rbf"
+    kernel_y: Optional[KernelSpec] = None
+    joint_kernel: str = "product"
+    bandwidth_x: Union[str, float] = "reference_kmm"
+    bandwidth_y: Union[str, float] = "median_heuristic"
+    y_scale: float = 1.0
+    align_scale: str = "none"
+    normalize_terms: bool = False
+    bandwidth_subsample: int = 2000
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("alpha_x", "alpha_y", "alpha_z", "rho", "lam_uniform"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative.")
+        if self.y_scale <= 0:
+            raise ValueError("y_scale must be positive.")
+        if self.align_scale not in _ALIGN_SCALES:
+            raise ValueError(f"align_scale must be one of {_ALIGN_SCALES}.")
+        if self.joint_kernel not in _JOINT_KERNELS:
+            raise ValueError(f"joint_kernel must be one of {_JOINT_KERNELS}.")
+        if self.bandwidth_subsample < 2:
+            raise ValueError("bandwidth_subsample must be at least 2.")
+
+    @classmethod
+    def from_mapping(cls, values: Optional[Mapping[str, Any]]) -> "KMMAlignmentConfig":
+        values = dict(values or {})
+        unknown = set(values) - {field.name for field in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown KMM-alignment hyperparameters: {sorted(unknown)}.")
+        return cls(**values)
+
+
+def centering_matrix(n_models: int) -> np.ndarray:
+    """Return the BPR-style centering matrix ``I - 11'/M``."""
+    return np.eye(n_models) - np.ones((n_models, n_models)) / n_models
+
+
+@dataclass
+class PreparedData:
+    xs: np.ndarray
+    xr: np.ndarray
+    ys: np.ndarray
+    yr: np.ndarray
+    n_classes: Optional[int]
+
+
+def prepare_data(X_synth, y_synth, X_real, y_real, task_type: str) -> PreparedData:
+    """Scale features and regression targets on the combined train-side data."""
+    xs = np.asarray(X_synth, dtype=float)
+    xr = np.asarray(X_real, dtype=float)
+    if len(xs) == 0 or len(xr) == 0:
+        raise ValueError("Both real and synthetic datasets must be non-empty.")
+    if xs.shape[1] != xr.shape[1]:
+        raise ValueError("Real and synthetic feature dimensions do not match.")
+    stacked = np.vstack([xr, xs])
+    mean, scale = stacked.mean(axis=0), stacked.std(axis=0)
+    scale[scale == 0] = 1.0
+    xs, xr = (xs - mean) / scale, (xr - mean) / scale
+
+    ys = np.asarray(y_synth).reshape(-1)
+    yr = np.asarray(y_real).reshape(-1)
+    if len(ys) != len(xs) or len(yr) != len(xr):
+        raise ValueError("Feature and target lengths do not match.")
+    if task_type == "regression":
+        ys, yr = ys.astype(float), yr.astype(float)
+        both = np.concatenate([yr, ys])
+        y_mean, y_scale = both.mean(), both.std() or 1.0
+        return PreparedData(
+            xs, xr, ((ys - y_mean) / y_scale)[:, None],
+            ((yr - y_mean) / y_scale)[:, None], None,
+        )
+    classes = np.unique(np.concatenate([yr, ys]))
+    return PreparedData(
+        xs, xr,
+        np.searchsorted(classes, ys)[:, None],
+        np.searchsorted(classes, yr)[:, None],
+        len(classes),
+    )
+
+
+@dataclass
+class KernelTerms:
+    """Kernel blocks ``name -> (K, kappa)`` and associated metadata."""
+
+    variant: str
+    blocks: Dict[str, Tuple[np.ndarray, np.ndarray]]
+    info: Dict[str, Any]
+
+
+def _y_features(codes: np.ndarray, n_classes: Optional[int], y_scale: float) -> np.ndarray:
+    if n_classes is None:
+        return y_scale * codes
+    return y_scale * np.eye(n_classes)[codes[:, 0]]
+
+
+def _product_mean_cross(kx, ky, xs, ys, xr, yr, block_size: int = 512) -> np.ndarray:
+    total = np.zeros(len(xs))
+    for start in range(0, len(xr), block_size):
+        stop = start + block_size
+        total += (kx(xs, xr[start:stop]) * ky(ys, yr[start:stop])).sum(axis=1)
+    return total / len(xr)
+
+
+def build_kernel_terms(
+    config: KMMAlignmentConfig, variant: str, data: PreparedData, task_type: str
+) -> KernelTerms:
+    """Build dense synthetic Gram matrices and blocked synthetic/real means."""
+    if variant not in VARIANTS:
+        raise ValueError(f"variant must be one of {VARIANTS}, got '{variant}'.")
+    subsample, seed = config.bandwidth_subsample, config.seed
+    classification = task_type != "regression"
+    y_spec = config.kernel_y if config.kernel_y is not None else ("delta" if classification else "rbf")
+    info: Dict[str, Any] = {"kernel_x": str(config.kernel_x), "kernel_y": str(y_spec)}
+
+    def x_kernel(points):
+        bandwidth = resolve_bandwidth(config.bandwidth_x, points, subsample, seed)
+        info["bandwidth_x"] = bandwidth
+        return make_kernel(config.kernel_x, bandwidth)
+
+    def y_kernel():
+        bandwidth = None if classification else resolve_bandwidth(config.bandwidth_y, data.ys, subsample, seed)
+        info["bandwidth_y"] = bandwidth
+        return make_kernel(y_spec, bandwidth if bandwidth is not None else 1.0)
+
+    blocks: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    if variant == "sum":
+        if config.alpha_x > 0:
+            kx = x_kernel(data.xs)
+            blocks["x"] = (kx(data.xs, data.xs), kx.mean_cross(data.xs, data.xr))
+        if config.alpha_y > 0:
+            ky = y_kernel()
+            blocks["y"] = (ky(data.ys, data.ys), ky.mean_cross(data.ys, data.yr))
+    elif config.joint_kernel == "product":
+        kx, ky = x_kernel(data.xs), y_kernel()
+        blocks["z"] = (
+            kx(data.xs, data.xs) * ky(data.ys, data.ys),
+            _product_mean_cross(kx, ky, data.xs, data.ys, data.xr, data.yr),
+        )
+    else:
+        zs = np.hstack([data.xs, _y_features(data.ys, data.n_classes, config.y_scale)])
+        zr = np.hstack([data.xr, _y_features(data.yr, data.n_classes, config.y_scale)])
+        kz = x_kernel(zs)
+        blocks["z"] = (kz(zs, zs), kz.mean_cross(zs, zr))
+    info["joint_kernel"] = config.joint_kernel if variant == "joint" else None
+    return KernelTerms(variant, blocks, info)
+
+
+def _make_psd(Q: np.ndarray) -> Tuple[np.ndarray, bool]:
+    """Symmetrize and clip negative eigenvalues if required."""
+    Q = (Q + Q.T) / 2.0
+    if not np.all(np.isfinite(Q)):
+        raise ValueError("Quadratic form contains non-finite values.")
+    try:
+        jitter = 1e-10 * max(1.0, float(np.max(np.abs(np.diag(Q)))))
+        np.linalg.cholesky(Q + jitter * np.eye(len(Q)))
+        return Q, False
+    except np.linalg.LinAlgError:
+        values, vectors = np.linalg.eigh(Q)
+        fixed = (vectors * np.clip(values, 0.0, None)) @ vectors.T
+        return (fixed + fixed.T) / 2.0, True
+
+
+def _alignment_weight_summaries(weights: np.ndarray) -> Dict[str, float]:
+    n = len(weights)
+    top = max(1, math.ceil(0.01 * n))
+    return {
+        "ess": float(1.0 / np.sum(weights ** 2)),
+        "top1pct_mass": float(np.sort(weights)[-top:].sum()),
+        "weight_sum": float(weights.sum()),
+        "max_weight": float(weights.max()),
+    }
+
+
+def solve_kmm_alignment(
+    terms: KernelTerms,
+    L: np.ndarray,
+    r: np.ndarray,
+    config: KMMAlignmentConfig,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Solve the selected calibration objective on the simplex with CLARABEL."""
+    L, r = np.asarray(L, dtype=float), np.asarray(r, dtype=float)
+    if L.ndim != 2:
+        raise ValueError("L must be a two-dimensional (n, M) loss matrix.")
+    n, n_models = L.shape
+    if n == 0 or n_models == 0 or len(r) != n_models:
+        raise ValueError("L must be non-empty with shape (n, M), and r must have length M.")
+    alphas = {"x": config.alpha_x, "y": config.alpha_y, "z": config.alpha_z}
+    blocks = {name: block for name, block in terms.blocks.items() if alphas[name] > 0}
+    u = np.full(n, 1.0 / n)
+    Lt = L.T
+    C = centering_matrix(n_models)
+    Cr = C @ r
+    CLt = C @ Lt
+    free_gamma = config.align_scale == "free_gamma"
+
+    def mmd(name: str, weights: np.ndarray) -> float:
+        K, kappa = blocks[name]
+        return float(weights @ K @ weights - 2.0 * kappa @ weights)
+
+    def align(weights: np.ndarray) -> float:
+        if not free_gamma:
+            return float(np.sum((r - Lt @ weights) ** 2))
+        denominator = float(Cr @ Cr)
+        gamma = max(0.0, float((CLt @ weights) @ Cr) / denominator) if denominator > 1e-15 else 0.0
+        return float(np.sum((CLt @ weights - gamma * Cr) ** 2))
+
+    def term_values(weights: np.ndarray) -> Dict[str, float]:
+        values = {f"mmd_{name}": mmd(name, weights) for name in blocks}
+        values["align"] = align(weights)
+        values["uniform"] = float(np.sum((weights - u) ** 2))
+        values["total"] = (
+            sum(alphas[name] * values[f"mmd_{name}"] for name in blocks)
+            + config.rho * values["align"] + config.lam_uniform * values["uniform"]
+        )
+        return values
+
+    before = term_values(u)
+    coefficients = {name: alphas[name] for name in blocks}
+    rho = config.rho
+    if config.normalize_terms:
+        def scale(value: float) -> float:
+            return abs(value) if abs(value) > 1e-12 else 1.0
+
+        coefficients = {name: alphas[name] / scale(before[f"mmd_{name}"]) for name in blocks}
+        rho = config.rho / scale(before["align"])
+
+    Q = config.lam_uniform * np.eye(n)
+    linear = -2.0 * config.lam_uniform * u
+    for name, (K, kappa) in blocks.items():
+        Q += coefficients[name] * K
+        linear -= 2.0 * coefficients[name] * kappa
+    Q, clipped = _make_psd(Q)
+
+    weights_var = cp.Variable(n)
+    objective = cp.quad_form(weights_var, cp.psd_wrap(Q)) + linear @ weights_var
+    if rho > 0:
+        if free_gamma:
+            gamma = cp.Variable(nonneg=True)
+            objective += rho * cp.sum_squares(CLt @ weights_var - gamma * Cr)
+        else:
+            objective += rho * cp.sum_squares(Lt @ weights_var - r)
+    problem = cp.Problem(cp.Minimize(objective), [weights_var >= 0, cp.sum(weights_var) == 1])
+    problem.solve(solver=SOLVER)
+    logger.info("KMM-alignment solve: solver=%s status=%s n=%d M=%d", SOLVER, problem.status, n, n_models)
+    if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) or weights_var.value is None:
+        raise RuntimeError(f"KMM-alignment solver {SOLVER} failed: status='{problem.status}'.")
+
+    weights = np.clip(np.asarray(weights_var.value, dtype=float), 0.0, None)
+    weight_sum = float(weights.sum())
+    if not np.isfinite(weight_sum) or weight_sum <= 0:
+        raise RuntimeError("KMM-alignment solver returned invalid weights.")
+    weights /= weight_sum
+    diagnostics: Dict[str, Any] = {
+        "variant": terms.variant,
+        "solver": SOLVER,
+        "solver_status": problem.status,
+        "psd_clipped": clipped,
+        "n_synth": n,
+        "n_models": n_models,
+        "align_scale": config.align_scale,
+        "normalize_terms": config.normalize_terms,
+        "terms_before": before,
+        "terms_after": term_values(weights),
+        "generator_saw_calibration_holdout": True,
+        **terms.info,
+        **_alignment_weight_summaries(weights),
+    }
+    return weights, diagnostics
+
+
+class KMMAlignmentCalibrator:
+    """Simplex-constrained calibration with sum or joint KMM alignment."""
+
+    def __init__(
+        self,
+        variant: str = "sum",
+        config: Union[KMMAlignmentConfig, Mapping[str, Any], None] = None,
+        task_type: str = "regression",
+        loss_type: str = "mse",
+        verbose: bool = False,
+        **overrides: Any,
+    ) -> None:
+        if variant not in VARIANTS:
+            raise ValueError(f"variant must be one of {VARIANTS}, got '{variant}'.")
+        if not isinstance(config, KMMAlignmentConfig):
+            config = KMMAlignmentConfig.from_mapping(config)
+        self.config = replace(config, **overrides) if overrides else config
+        self.variant = variant
+        self.task_type = task_type
+        self.loss_type = loss_type
+        self.verbose = verbose
+        self._loss_helper = SyntheticDataCalibrator(
+            verbose=False, task_type=task_type, loss_type=loss_type
+        )
+        self.weights: Optional[np.ndarray] = None
+        self.loss_matrix: Optional[np.ndarray] = None
+        self.real_losses: Optional[np.ndarray] = None
+        self.diagnostics_: Dict[str, Any] = {}
+        self.fitted = False
+
+    def fit(
+        self,
+        calibration_models: List[Any],
+        X_synth: pd.DataFrame,
+        y_synth: pd.Series,
+        X_real_val: pd.DataFrame,
+        y_real_val: pd.Series,
+    ) -> None:
+        if not calibration_models:
+            raise ValueError("At least one calibration model is required.")
+        L = np.column_stack([
+            self._loss_helper._compute_sample_losses(model, X_synth, y_synth)
+            for model in calibration_models
+        ])
+        r = np.asarray([
+            self._loss_helper._compute_real_loss(model, X_real_val, y_real_val)
+            for model in calibration_models
+        ], dtype=float)
+        self.fit_arrays(L, r, X_synth, y_synth, X_real_val, y_real_val)
+
+    def fit_arrays(
+        self,
+        L: np.ndarray,
+        r: np.ndarray,
+        X_synth,
+        y_synth,
+        X_real_val,
+        y_real_val,
+        terms: Optional[KernelTerms] = None,
+    ) -> None:
+        """Fit from ``L``/``r`` or reuse precomputed kernel terms."""
+        L, r = np.asarray(L, dtype=float), np.asarray(r, dtype=float)
+        if L.ndim != 2 or L.shape[0] != len(X_synth) or L.shape[1] != len(r):
+            raise ValueError("L must have shape (len(X_synth), len(r)).")
+        if terms is None:
+            data = prepare_data(X_synth, y_synth, X_real_val, y_real_val, self.task_type)
+            terms = build_kernel_terms(self.config, self.variant, data, self.task_type)
+        weights, diagnostics = solve_kmm_alignment(terms, L, r, self.config)
+        self.weights = weights
+        self.loss_matrix = L
+        self.real_losses = r
+        self.diagnostics_ = diagnostics
+        self.fitted = True
+        if self.verbose:
+            print(
+                f"  KMM-alignment ({self.variant}): ESS={diagnostics['ess']:.1f}, "
+                f"status={diagnostics['solver_status']}"
+            )
+
+    def evaluate_calibrated_loss(self, model: Any, X_synth: pd.DataFrame, y_synth: pd.Series) -> float:
+        if not self.fitted or self.weights is None:
+            raise ValueError("Calibrator not fitted. Call fit() first.")
+        losses = self._loss_helper._compute_sample_losses(model, X_synth, y_synth)
+        return float(losses @ self.weights)
 
     def compute_weights_for_samples(self, y_synth: Optional[pd.Series] = None) -> np.ndarray:
         if not self.fitted or self.weights is None:

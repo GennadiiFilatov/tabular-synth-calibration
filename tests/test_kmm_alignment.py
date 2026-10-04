@@ -1,4 +1,7 @@
 import os
+from pathlib import Path
+import re
+import subprocess
 import sys
 
 import cvxpy as cp
@@ -9,9 +12,8 @@ from scipy.optimize import minimize
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from synth_validation import kmm_alignment as km
 from synth_validation.family_composition import _MODEL_LOSS_BASED_METHODS
-from synth_validation.kmm_alignment import (
+from synth_validation.calibrator import (
     KMMAlignmentCalibrator,
     KMMAlignmentConfig,
     KernelTerms,
@@ -20,6 +22,7 @@ from synth_validation.kmm_alignment import (
     prepare_data,
     solve_kmm_alignment,
 )
+import synth_validation.calibrator as km
 from synth_validation.runner import ExperimentRunner
 
 
@@ -273,3 +276,32 @@ def test_methods_are_registered_in_runner_and_family_experiments():
         X_real_val=X_real, y_real_val=y_real,
     )
     assert registry["kmm_alignment_joint"].fitted
+
+
+def test_package_import_uses_calibrator_without_kmm_alignment_module():
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    package_root = source_root / "synth_validation"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+    code = (
+        "import sys, synth_validation; "
+        "from synth_validation.calibrator import KMMAlignmentCalibrator, KMMAlignmentConfig; "
+        "assert KMMAlignmentCalibrator and KMMAlignmentConfig; "
+        "assert 'synth_validation.kmm_alignment' not in sys.modules"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=source_root.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+    old_module_import = re.compile(
+        r"^\s*(?:from\s+(?:\.kmm_alignment|synth_validation\.kmm_alignment)\s+import"
+        r"|import\s+synth_validation\.kmm_alignment)",
+        re.MULTILINE,
+    )
+    for source_file in package_root.glob("*.py"):
+        assert not old_module_import.search(source_file.read_text(encoding="utf-8")), source_file

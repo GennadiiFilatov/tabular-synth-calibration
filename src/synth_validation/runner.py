@@ -22,7 +22,7 @@ from .data_loader import DataLoader
 from .generation import SyntheticDataGenerator
 from .models import ModelSelectionFramework
 from .pooling import PoolConfig, assert_disjoint_pools, build_pools
-from .kmm_alignment import KMMAlignmentCalibrator
+from .calibrator import KMMAlignmentCalibrator
 from .confidence import ConfidenceIntervalEstimator
 from .metrics import EvaluationMetrics
 from .utility_decomposition import (
