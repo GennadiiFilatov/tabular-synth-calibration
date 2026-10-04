@@ -352,6 +352,9 @@ def _run_regimes(
                     trained_ids.update(pool_meta["h_cal_ids"])
 
                 rows.append({
+                    "dataset": runner.dataset_name,
+                    "generator": runner.synth_method,
+                    "seed": random_state,
                     "regime": regime["pool_regime"],
                     "composition_name": regime_name,
                     "families": ",".join(regime["families"]),
@@ -383,6 +386,7 @@ def _run_regimes(
                     } if model_loss_methods else {},
                     "pool_seed": pool_seed,
                     "synthetic_draw_id": synthetic_draw_id,
+                    "generator_saw_calibration_holdout": True,
                     "family_metrics": family_slices,
                     "heldout_uncalibrated_spearman": family_slices["heldout"]["uncalibrated_spearman"],
                     "heldout_calibrated_spearman": family_slices["heldout"]["calibrated_spearman"],
