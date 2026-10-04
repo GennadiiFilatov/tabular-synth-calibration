@@ -1,29 +1,20 @@
 """
 Model-family dependence of synthetic-data calibration (WP1 extension).
 
-This module measures how the composition and size of the calibration pool
-``H_cal`` (drawn from ``ModelSelectionFramework.FAMILIES`` = linear / xgboost /
-random_forest / mlp) affects the quality of synthetic-data calibration:
+This module measures calibration transfer across four model families using
+disjoint architecture universes ``U_eval`` and ``U_cal``. Each fold draws
+``H_eval`` only from ``U_eval`` and ``H_cal`` only from ``U_cal``.
 
-- ``run_family_composition_experiment``: fixes ``M_calibration`` and varies
-  which families ``H_cal`` is drawn from (single-family pools, leave-one-
-  family-out (LOFO) pools, and a "random_mixed" baseline drawn from all
-  families), then measures transfer to a fixed, diverse evaluation pool
-  ``H_eval`` (the complement of ``H_cal`` within the full architecture pool).
-- ``run_mcal_sweep_experiment``: fixes the family composition (default: all
-  families) and varies the calibration pool size ``M_calibration``.
+- ``run_family_composition_experiment`` varies random-mixed,
+    calibration-family-out (LOFO_cal), and evaluation-family-out (LOFO_eval)
+    restrictions while keeping configured pool sizes fixed.
+- ``run_mcal_sweep_experiment`` fixes calibration-family composition and
+    varies ``M_calibration``.
 
-Both functions reuse an already-configured ``ExperimentRunner`` (data loader,
-model selector, calibrator registry, generative-model training) so that, for
-a given fold, the SAME synthetic draw is shared across every regime being
-compared, keeping the generator fixed as a controlled variable (per the
-research plan, generator hyperparameter tuning is intentionally disabled
-here).
-
-Only calibration methods that depend on the calibration-model loss matrix
-("alignment", "bpr") are supported: "density" and "kmm" calibrate purely on
-covariates (X_real vs. X_synth) and are therefore insensitive to the
-model-family composition of ``H_cal`` by construction.
+Both functions reuse an already-configured ``ExperimentRunner`` and share one
+synthetic draw across regimes within a fold. Methods using the calibration-
+model loss matrix ("alignment", its "constrained" alias, and "bpr") are
+supported here.
 """
 
 import warnings
@@ -36,7 +27,7 @@ from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 
 from .metrics import EvaluationMetrics
 from .runner import ExperimentRunner
-from .utils import CV_RANDOM_STATE
+from .utils import CV_RANDOM_STATE, RANDOM_SEED
 
 # Only these calibration methods expose a per-sample loss matrix over H_cal,
 # so only these are meaningfully affected by the family composition of H_cal.
@@ -76,19 +67,42 @@ def _validate_and_build_pool(
 
 
 def default_family_compositions(family_universe: Sequence[str]) -> Dict[str, List[str]]:
-    """Build the standard set of composition regimes for a family universe.
-
-    Returns a dict with one "random_mixed" regime (all families), one
-    single-family regime per family, and one leave-one-family-out (LOFO)
-    regime per family (all families except the named one).
-    """
+    """Build random-mixed and bidirectional LOFO regimes."""
     families = list(family_universe)
     compositions: Dict[str, List[str]] = {"random_mixed": list(families)}
     for family in families:
-        compositions[f"{family}_only"] = [family]
-    for family in families:
         compositions[f"lofo_{family}"] = [f for f in families if f != family]
+    for family in families:
+        compositions[f"lofo_eval({family})"] = list(families)
     return compositions
+
+
+def _pool_regime_name(name: str, families: Sequence[str], family_universe: Sequence[str]) -> str:
+    """Map the legacy family-list API to an explicit pool regime."""
+    if name == "random_mixed":
+        return "random_mixed"
+    if name.startswith("lofo_eval(") and name.endswith(")"):
+        return name
+    if name.startswith("lofo_"):
+        family = name[len("lofo_"):]
+        if family not in family_universe:
+            raise ValueError(f"Unknown LOFO family '{family}' in regime '{name}'.")
+        return f"lofo_cal({family})"
+    if name.endswith("_only"):
+        family = name[:-len("_only")]
+        if family not in family_universe:
+            raise ValueError(f"Unknown family '{family}' in regime '{name}'.")
+        return f"{family}_only"
+
+    selected = list(dict.fromkeys(families))
+    if set(selected) == set(family_universe):
+        return "random_mixed"
+    missing = set(family_universe) - set(selected)
+    if len(missing) == 1 and len(selected) == len(family_universe) - 1:
+        return f"lofo_cal({next(iter(missing))})"
+    if len(selected) == 1:
+        return f"{selected[0]}_only"
+    return f"cal_families({','.join(selected)})"
 
 
 def _run_regimes(
@@ -103,12 +117,9 @@ def _run_regimes(
     """Shared k-fold engine behind both public experiment functions.
 
     `regimes` maps a regime name -> {"families": [...], "M_calibration": int}.
-    For each fold, ONE synthetic draw is generated and reused across every
-    regime; per regime, ``M_calibration`` models are sampled from the
-    regime's family-restricted pool to form H_cal, and the complement of
-    H_cal within the FULL architecture pool forms H_eval (so calibration
-    transfer to the complete, diverse model space can be measured even when
-    H_cal is restricted to one or a few families).
+    For each fold, one synthetic draw is reused across regimes. H_eval and
+    H_cal are selected from separate architecture universes and validated
+    before any architecture is trained.
     """
     if calibration_method not in _MODEL_LOSS_BASED_METHODS:
         raise ValueError(
@@ -118,31 +129,41 @@ def _run_regimes(
         )
 
     family_universe = runner.model_selector.FAMILIES
-    full_architectures = runner.model_selector.get_model_architectures()
-    n_total_models = len(full_architectures)
+    u_eval, u_cal = runner._get_architecture_universes()
+    primary_h_eval, _, _ = runner._build_model_pools(
+        "random_mixed", 1, fold_idx=0
+    )
 
     valid_regimes: Dict[str, Dict[str, Any]] = {}
     for name, spec in regimes.items():
-        families, pool = _validate_and_build_pool(full_architectures, spec["families"], family_universe)
+        families = list(dict.fromkeys(spec["families"]))
+        pool_regime = _pool_regime_name(name, families, family_universe)
         m_cal = spec["M_calibration"]
-
-        if m_cal <= 0:
-            warnings.warn(f"[skip] Regime '{name}': M_calibration must be positive, got {m_cal}.")
-            continue
-        if m_cal > len(pool):
-            warnings.warn(
-                f"[skip] Regime '{name}': M_calibration={m_cal} exceeds pool size "
-                f"{len(pool)} for families {families}."
+        if pool_regime == "random_mixed" or pool_regime.startswith("lofo_eval("):
+            cal_families = list(family_universe)
+        elif pool_regime.startswith("lofo_cal("):
+            excluded = pool_regime[len("lofo_cal("):-1]
+            cal_families = [family for family in family_universe if family != excluded]
+        elif pool_regime.endswith("_only"):
+            cal_families = [pool_regime[:-len("_only")]]
+        else:
+            cal_families = pool_regime[len("cal_families("):-1].split(",")
+        pool_size = sum(a.family in cal_families for a in u_cal)
+        if m_cal <= 0 or m_cal > pool_size:
+            family_sizes = {
+                family: sum(a.family == family for a in u_cal)
+                for family in cal_families
+            }
+            raise ValueError(
+                f"Regime '{name}' requests M_calibration={m_cal}, but its "
+                f"U_cal pool has {pool_size} architectures by family: {family_sizes}."
             )
-            continue
-        if m_cal >= n_total_models:
-            warnings.warn(
-                f"[skip] Regime '{name}': M_calibration={m_cal} must be < total "
-                f"architectures ({n_total_models})."
-            )
-            continue
-
-        valid_regimes[name] = {"families": families, "M_calibration": m_cal, "pool": pool}
+        valid_regimes[name] = {
+            "families": families,
+            "M_calibration": m_cal,
+            "pool_regime": pool_regime,
+            "n_h_cal_pool": pool_size,
+        }
 
     if not valid_regimes:
         warnings.warn("No valid regimes to run; returning an empty DataFrame.")
@@ -210,28 +231,34 @@ def _run_regimes(
         # Cache trained models per architecture/role within this fold, since the
         # same architecture can appear in H_cal for one regime and H_eval for
         # another; training data differs by role (calib subset vs. full fold train).
-        calib_model_cache: Dict[int, Any] = {}
-        eval_model_cache: Dict[int, Any] = {}
+        calib_model_cache: Dict[str, Any] = {}
+        eval_model_cache: Dict[str, Any] = {}
 
-        def _get_trained(config: Any, X: pd.DataFrame, y: pd.Series, cache: Dict[int, Any]) -> Any:
-            key = id(config)
+        def _get_trained(
+            config: Any,
+            X: pd.DataFrame,
+            y: pd.Series,
+            cache: Dict[Any, Any],
+            role: str,
+            seed: int,
+        ) -> Any:
+            key = (config.stable_id, seed) if role == "calibration" else config.stable_id
             if key not in cache:
-                cache[key] = runner.model_selector.train_model(config, X, y)
+                role_seed = seed if role == "calibration" else runner.pool_config.eval_pool_seed
+                cache[key] = runner._train_pool_model(config, X, y, role, fold_idx, role_seed)
             return cache[key]
 
         for regime_name, regime in valid_regimes.items():
-            pool = regime["pool"]
             m_cal = regime["M_calibration"]
-
-            rng = np.random.RandomState(_regime_seed(random_state, fold_idx, regime_name))
-            shuffled_pool = pool.copy()
-            rng.shuffle(shuffled_pool)
-            h_cal_architectures = shuffled_pool[:m_cal]
-            h_cal_names = {a.name for a in h_cal_architectures}
-            h_eval_architectures = [a for a in full_architectures if a.name not in h_cal_names]
+            pool_seed = _regime_seed(runner.pool_config.cal_seed, fold_idx, regime_name)
+            h_eval_architectures, h_cal_architectures, pool_meta = runner._build_model_pools(
+                regime["pool_regime"], m_cal, fold_idx,
+                primary_h_eval=primary_h_eval,
+                cal_seed=pool_seed,
+            )
 
             h_cal_models = [
-                _get_trained(cfg, X_train_calib, y_train_calib, calib_model_cache)
+                _get_trained(cfg, X_train_calib, y_train_calib, calib_model_cache, "calibration", pool_seed)
                 for cfg in h_cal_architectures
             ]
 
@@ -246,7 +273,7 @@ def _run_regimes(
             )
 
             h_eval_models = [
-                _get_trained(cfg, X_train_fold_proc, y_train_fold_proc, eval_model_cache)
+                _get_trained(cfg, X_train_fold_proc, y_train_fold_proc, eval_model_cache, "evaluation", pool_meta["eval_pool_seed"])
                 for cfg in h_eval_architectures
             ]
 
@@ -279,13 +306,54 @@ def _run_regimes(
             else:
                 kappa, rho_cal = np.nan, np.nan
 
+            family_slices = runner._family_metric_slices(
+                h_eval_architectures,
+                (
+                    set(family_universe)
+                    if regime["pool_regime"] == "random_mixed"
+                    else {architecture.family for architecture in h_cal_architectures}
+                ),
+                real_losses,
+                synth_losses,
+                calib_losses,
+            )
+
             rows.append({
-                "regime": regime_name,
+                "regime": regime["pool_regime"],
+                "composition_name": regime_name,
                 "families": ",".join(regime["families"]),
                 "fold": fold_idx + 1,
                 "M_calibration": m_cal,
-                "n_h_cal_pool": len(pool),
+                "n_h_cal_pool": regime["n_h_cal_pool"],
                 "n_h_eval": len(h_eval_architectures),
+                "h_eval_ids": pool_meta["h_eval_ids"],
+                "h_cal_ids": pool_meta["h_cal_ids"],
+                "trained_architecture_ids": sorted(set(pool_meta["h_eval_ids"]) | set(pool_meta["h_cal_ids"])),
+                "excluded_family": pool_meta["excluded_family"],
+                "eval_pool_seed": pool_meta["eval_pool_seed"],
+                "cal_seed": pool_meta["cal_seed"],
+                "cv_seed": random_state,
+                "calibration_split_seed": random_state + fold_idx,
+                "architecture_universe_seed": pool_meta.get("architecture_universe_seed", RANDOM_SEED),
+                "global_random_seed": RANDOM_SEED,
+                "eval_training_seeds": {
+                    architecture.stable_id: runner._pool_model_seed(
+                        architecture, "evaluation", fold_idx, runner.pool_config.eval_pool_seed
+                    )
+                    for architecture in h_eval_architectures
+                },
+                "cal_training_seeds": {
+                    architecture.stable_id: runner._pool_model_seed(
+                        architecture, "calibration", fold_idx, pool_seed
+                    )
+                    for architecture in h_cal_architectures
+                },
+                "pool_seed": pool_seed,
+                "family_metrics": family_slices,
+                "heldout_uncalibrated_spearman": family_slices["heldout"]["uncalibrated_spearman"],
+                "heldout_calibrated_spearman": family_slices["heldout"]["calibrated_spearman"],
+                "seen_uncalibrated_spearman": family_slices["seen"]["uncalibrated_spearman"],
+                "seen_calibrated_spearman": family_slices["seen"]["calibrated_spearman"],
                 "calibration_method": calibration_method,
                 "uncalibrated_spearman": uncalib_rho,
                 "calibrated_spearman": calib_rho,
@@ -302,6 +370,16 @@ def _run_regimes(
             })
 
             if runner.verbose:
+                selected_ids = set(pool_meta["h_eval_ids"]) | set(pool_meta["h_cal_ids"])
+                trained_by_family = {
+                    family: sum(a.stable_id in selected_ids and a.family == family for a in (*u_eval, *u_cal))
+                    for family in family_universe
+                }
+                skipped_by_family = {
+                    family: sum(a.stable_id not in selected_ids and a.family == family for a in (*u_eval, *u_cal))
+                    for family in family_universe
+                }
+                print(f"   trained by family={trained_by_family}; skipped by family={skipped_by_family}")
                 print(
                     f"   [{regime_name}] families={regime['families']} M_cal={m_cal} "
                     f"calibrated_rho={calib_rho:.3f} (uncalibrated={uncalib_rho:.3f})"
@@ -313,7 +391,7 @@ def _run_regimes(
 def run_family_composition_experiment(
     runner: ExperimentRunner,
     compositions: Optional[Dict[str, Sequence[str]]] = None,
-    M_calibration: int = 10,
+    M_calibration: Optional[int] = None,
     n_folds: int = 5,
     synth_size_multiplier: float = 1.0,
     calib_test_ratio: float = 0.2,
@@ -322,25 +400,18 @@ def run_family_composition_experiment(
 ) -> pd.DataFrame:
     """Measure how the family composition of H_cal affects calibration quality.
 
-    For each named composition, ``M_calibration`` models are sampled from the
-    architectures belonging to the composition's families to form H_cal; the
-    complement within the full architecture pool forms H_eval. All
-    compositions share the same per-fold synthetic draw for a fair,
-    apples-to-apples comparison.
+    For each named regime, a fixed-size H_eval is sampled from U_eval and
+    ``M_calibration`` architectures are sampled from the constrained part of
+    U_cal. Both pools are disjoint and share the same per-fold synthetic draw.
 
     Args:
         runner: A configured ``ExperimentRunner`` (dataset/synth_method/task_type
             already set; a pretrained generator may be loaded via
             ``runner.load_gan_model(...)`` beforehand to avoid retraining it).
-        compositions: Mapping of regime name -> list of family names (subset of
-            ``ModelSelectionFramework.FAMILIES``). Defaults to
-            ``default_family_compositions(runner.model_selector.FAMILIES)``,
-            i.e. one "random_mixed", one single-family, and one leave-one-
-            family-out (LOFO) regime per family.
+        compositions: Mapping of regime name -> list of calibration families.
+            Defaults to the modes configured in ``runner.pool_config``.
         M_calibration: Calibration pool size used for every composition.
-            Compositions whose family-restricted pool is smaller than this
-            are skipped with a warning (e.g. a single-family pool of 15
-            models cannot support ``M_calibration=20``).
+            A regime with insufficient U_cal architectures raises ValueError.
         n_folds: Number of cross-validation folds.
         synth_size_multiplier: Multiplier for synthetic sample size relative
             to the fold's held-out test size.
@@ -349,8 +420,8 @@ def run_family_composition_experiment(
         calibration_method: One of "alignment", "constrained" (alias), or "bpr" (methods that use a
             per-model loss matrix over H_cal; "density"/"kmm" are covariate-
             only and thus insensitive to H_cal's family composition).
-        random_state: Base random seed (folds, calib splits, and per-regime
-            model sampling all derive from this).
+        random_state: Base seed for folds and calibration data splits.
+            Architecture-pool seeds are controlled by ``runner.pool_config``.
 
     Returns:
         A tidy DataFrame with one row per (regime, fold), including
@@ -358,8 +429,24 @@ def run_family_composition_experiment(
         Gain, and the WP3 deployment diagnostics (ESS, w_max, weight_entropy,
         condition_number, rho_cal).
     """
+    M_calibration = runner.pool_config.M_calibration if M_calibration is None else M_calibration
     if compositions is None:
-        compositions = default_family_compositions(runner.model_selector.FAMILIES)
+        family_universe = list(runner.model_selector.FAMILIES)
+        compositions = {}
+        for regime in runner.pool_config.regimes:
+            if regime == "random_mixed" or regime.startswith("lofo_eval("):
+                compositions[regime] = family_universe
+            elif regime.startswith("lofo_cal("):
+                excluded = regime[len("lofo_cal("):-1]
+                compositions[f"lofo_{excluded}"] = [
+                    family for family in family_universe if family != excluded
+                ]
+            elif regime.endswith("_only"):
+                compositions[regime] = [regime[:-len("_only")]]
+            elif regime.startswith("cal_families("):
+                compositions[regime] = regime[len("cal_families("):-1].split(",")
+            else:
+                raise ValueError(f"Unknown configured pool regime '{regime}'.")
 
     regimes = {
         name: {"families": list(families), "M_calibration": M_calibration}
@@ -411,9 +498,9 @@ def run_mcal_sweep_experiment(
         random_state: Base random seed.
 
     Returns:
-        A tidy DataFrame with one row per (M_calibration, fold); the
-        "regime" column is named ``f"M{m}"`` and "M_calibration" holds the
-        integer sweep value for convenient plotting.
+        A tidy DataFrame with one row per (M_calibration, fold); "regime" is the
+        canonical pool regime, "composition_name" is ``f"M{m}"`` and
+        "M_calibration" holds the integer sweep value for convenient plotting.
     """
     if families is None:
         families = list(runner.model_selector.FAMILIES)

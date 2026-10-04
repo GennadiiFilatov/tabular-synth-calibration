@@ -15,6 +15,7 @@ from .runner import ExperimentRunner
 from .calibrator import SyntheticDataCalibrator
 from .shap_analizer import SHAPWeightsAnalyzer
 from .family_composition import run_family_composition_experiment, run_mcal_sweep_experiment
+from .pooling import PoolConfig, assert_disjoint_pools, assert_disjoint_universes, build_pools
 
 # Try importing optional modules
 try:
@@ -36,6 +37,10 @@ __all__ = [
     'TheoreticalFramework',
     'run_family_composition_experiment',
     'run_mcal_sweep_experiment',
+    'PoolConfig',
+    'build_pools',
+    'assert_disjoint_pools',
+    'assert_disjoint_universes',
     
     # Utilities
     'RANDOM_SEED',

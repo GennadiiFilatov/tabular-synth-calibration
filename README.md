@@ -72,10 +72,13 @@ tabular-synth-calibration/
 │   ├── data_loader.py     # UCI dataset loading and preprocessing
 │   ├── shap_analizer.py   # SHAP-based feature importance
 │   ├── theory.py          # Theoretical bounds and guarantees
+│   ├── family_composition.py  # Model-family dependence of calibration (WP1)
 │   └── utils.py           # Shared utilities
 ├── notebooks/
 │   ├── gan_models/        # Pretrained generative model checkpoints
 │   └── *.ipynb            # Experiment notebooks (Parts 1–3)
+├── tests/
+│   └── test_family_composition.py
 └── requirements.txt
 ```
 
@@ -125,7 +128,19 @@ results_bpr = runner.run_kfold_bpr_calibration_experiment(
 | `bpr_tau` | 0.1 | Score distribution temperature — keep ≤ 1.0 for regression |
 | `bpr_beta` | 10.0 | Pairwise margin penalty — values < 1 harm regression |
 | `bpr_lambda_reg` | 0.8 | L2 regularisation — higher is better for BPR |
-| `M_calibration` | 25 | Calibration pool size — minimum viable is 10 |
+| `M_calibration` | 50 | Calibration-pool size; configurable per experiment |
+
+---
+
+## Experiments
+
+Each task builds disjoint `U_eval` and `U_cal` architecture universes with 100 configurations each (25 per family). Experiments select a fixed-size `H_eval` of 50 architectures from `U_eval` and a configurable `H_cal` from `U_cal`; pools are checked by stable architecture ID before training. Pool IDs, regimes, and seeds are stored in fold results.
+
+`src/synth_validation/family_composition.py` measures how the **model-family composition** and **size** of `H_cal` affect calibration quality. It exposes two functions built on top of `ExperimentRunner`:
+
+- `run_family_composition_experiment` — supports `random_mixed`, `LOFO_cal(f)`, and `LOFO_eval(f)` with fixed evaluator pools and metrics split by seen versus held-out families. Explicit single-family compositions remain available when their U_cal capacity supports `M_calibration`.
+- `run_mcal_sweep_experiment` — fixes the family composition of `H_cal` (default: all families) and sweeps the calibration pool size `M_calibration`.
+
 
 ---
 

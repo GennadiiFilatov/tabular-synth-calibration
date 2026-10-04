@@ -5,7 +5,9 @@ Main orchestration class for K-fold calibration experiments with synthetic data.
 """
 
 import json
+import hashlib
 import pickle
+import zlib
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -15,10 +17,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sklearn.model_selection import train_test_split, KFold, StratifiedKFold
 
-from .utils import CV_RANDOM_STATE
+from .utils import CV_RANDOM_STATE, RANDOM_SEED
 from .data_loader import DataLoader
 from .generation import SyntheticDataGenerator
 from .models import ModelSelectionFramework
+from .pooling import PoolConfig, assert_disjoint_pools, build_pools
 from .confidence import ConfidenceIntervalEstimator
 from .metrics import EvaluationMetrics
 from .utility_decomposition import (
@@ -79,6 +82,7 @@ class ExperimentRunner:
                  kmm_sigma: Optional[float] = None,
                  kmm_max_real_ref: int = 2000,
                  kmm_max_synth_ref: int = 2000,
+                 pool_config: Optional[PoolConfig] = None,
                  ) -> None:
         """
         Initialize experiment runner.
@@ -137,6 +141,8 @@ class ExperimentRunner:
         self.density_xgb_tree_method = density_xgb_tree_method
         self.density_xgb_n_jobs = density_xgb_n_jobs
         self.density_random_state = density_random_state
+        self.pool_config = pool_config or PoolConfig()
+        self._architecture_universes = None
 
         self._last_kmm_calibrator = None
         self.kmm_kern = kmm_kern
@@ -184,6 +190,255 @@ class ExperimentRunner:
         self.yreal = None
         self.xsynth = None
         self.ysynth = None
+
+    def _get_architecture_universes(self):
+        """Return the runner's cached, disjoint architecture universes."""
+        if self._architecture_universes is None:
+            self._architecture_universes = self.model_selector.get_architecture_universes(
+                family_pool_size=self.pool_config.family_pool_size,
+                seed=self.pool_config.universe_seed,
+            )
+        return self._architecture_universes
+
+    def _standard_pool_regime(self) -> str:
+        """Return the single configured regime used by the standard k-fold paths."""
+        regimes = self.pool_config.regimes
+        if len(regimes) != 1:
+            raise ValueError(
+                "Standard runner experiments support exactly one pool regime; got "
+                f"{list(regimes)}. Use the family_composition runners for several regimes."
+            )
+        return regimes[0]
+
+    def _loss_sort_candidates(self, regime: str, m_cal: Optional[int]):
+        """Return (M_calibration, candidates) for the loss-sort experiment.
+
+        Loss-sort deliberately trains and scores every eligible U_cal candidate
+        on the calibration split before choosing H_cal, so those unselected
+        candidates are trained as well. They come only from U_cal and never
+        overlap H_eval.
+        """
+        _, u_cal = self._get_architecture_universes()
+        cal_families = self._calibration_families_for_regime(regime)
+        candidates = [a for a in u_cal if a.family in cal_families]
+        m_cal = self.pool_config.M_calibration if m_cal is None else m_cal
+        if m_cal <= 0 or m_cal > len(candidates):
+            family_sizes = {
+                family: sum(a.family == family for a in candidates)
+                for family in cal_families
+            }
+            raise ValueError(
+                f"Loss-sort regime '{regime}' requests M_calibration={m_cal}, "
+                f"but has {len(candidates)} eligible U_cal candidates by family: "
+                f"{family_sizes}."
+            )
+        return m_cal, candidates
+
+    def _calibration_families_for_regime(self, regime: str):
+        """Return the U_cal families eligible under a pool regime."""
+        families = list(self.model_selector.FAMILIES)
+        if regime == "random_mixed" or regime.startswith("lofo_eval("):
+            return families
+        if regime.startswith("lofo_cal(") and regime.endswith(")"):
+            excluded = regime[len("lofo_cal("):-1]
+            if excluded not in families:
+                raise ValueError(f"Unknown family '{excluded}' in regime '{regime}'.")
+            return [family for family in families if family != excluded]
+        if regime.endswith("_only"):
+            selected = regime[:-len("_only")]
+            if selected not in families:
+                raise ValueError(f"Unknown family '{selected}' in regime '{regime}'.")
+            return [selected]
+        if regime.startswith("cal_families(") and regime.endswith(")"):
+            selected = regime[len("cal_families("):-1].split(",")
+            unknown = set(selected) - set(families)
+            if unknown:
+                raise ValueError(f"Unknown families in regime '{regime}': {sorted(unknown)}.")
+            return list(dict.fromkeys(selected))
+        raise ValueError(f"Unknown pool regime '{regime}'.")
+
+    def _build_model_pools(
+        self,
+        regime: str,
+        m_cal: Optional[int],
+        fold_idx: int,
+        primary_h_eval=None,
+        eval_pool_seed: Optional[int] = None,
+        cal_seed: Optional[int] = None,
+    ):
+        """Build a seeded pair of disjoint architecture pools for one fold."""
+        u_eval, u_cal = self._get_architecture_universes()
+        regime_offset = zlib.crc32(regime.encode("utf-8")) % 100_000
+        effective_m_cal = self.pool_config.M_calibration if m_cal is None else m_cal
+        base_eval_seed = self.pool_config.eval_pool_seed if eval_pool_seed is None else eval_pool_seed
+        eval_seed = base_eval_seed + regime_offset if regime.startswith("lofo_eval(") else base_eval_seed
+        effective_cal_seed = (
+            self.pool_config.cal_seed + fold_idx + regime_offset
+            if cal_seed is None else cal_seed
+        )
+        pools = build_pools(
+            u_eval=u_eval,
+            u_cal=u_cal,
+            regime=regime,
+            n_eval=self.pool_config.n_eval,
+            m_cal=effective_m_cal,
+            eval_pool_seed=eval_seed,
+            cal_seed=effective_cal_seed,
+            family_universe=self.model_selector.FAMILIES,
+            primary_h_eval=primary_h_eval,
+        )
+        pools[2]["fold_idx"] = fold_idx
+        pools[2]["architecture_universe_seed"] = self.pool_config.universe_seed
+        pools[2]["cv_seed"] = CV_RANDOM_STATE
+        pools[2]["calibration_split_seed"] = CV_RANDOM_STATE + fold_idx
+        return pools
+
+    def _pool_model_seed(self, config, role: str, fold_idx: int, seed_override: Optional[int] = None) -> int:
+        """Derive a stable, role-specific estimator seed."""
+        default_seed = self.pool_config.eval_pool_seed if role == "evaluation" else self.pool_config.cal_seed
+        role_seed = default_seed if seed_override is None else seed_override
+        seed_material = f"{role}:{fold_idx}:{config.stable_id}:{role_seed}"
+        return int.from_bytes(hashlib.sha256(seed_material.encode("utf-8")).digest()[:4], "big")
+
+    def _train_pool_model(
+        self, config, X_train, y_train, role: str, fold_idx: int,
+        seed_override: Optional[int] = None,
+    ):
+        """Train a fresh model with a deterministic role-specific seed."""
+        seed = self._pool_model_seed(config, role, fold_idx, seed_override)
+        return self.model_selector.train_model(config, X_train, y_train, random_seed=seed)
+
+    def _family_metric_slices(
+        self,
+        architectures,
+        calibration_families,
+        real_losses,
+        synth_losses,
+        calibrated_losses,
+    ):
+        """Compute ranking and calibration metrics for seen and held-out families."""
+        result = {}
+        slices = {
+            "heldout": [i for i, a in enumerate(architectures) if a.family not in calibration_families],
+            "seen": [i for i, a in enumerate(architectures) if a.family in calibration_families],
+        }
+        for label, indices in slices.items():
+            if not indices:
+                result[label] = {
+                    "n_eval": 0,
+                    "uncalibrated_spearman": np.nan,
+                    "calibrated_spearman": np.nan,
+                    "Reg@1_w": np.nan,
+                    "Reg@1_u": np.nan,
+                    "NormReg@1": np.nan,
+                    "Gain": np.nan,
+                    "ExcessHarm": np.nan,
+                    "rank_analysis_uncalibrated": None,
+                    "rank_analysis_calibrated": None,
+                }
+                continue
+            real = np.asarray(real_losses)[indices]
+            synth = np.asarray(synth_losses)[indices]
+            calibrated = np.asarray(calibrated_losses)[indices]
+            regret_calibrated = EvaluationMetrics.reg_at_1(real, calibrated)
+            regret_uncalibrated = EvaluationMetrics.reg_at_1(real, synth)
+            excess = EvaluationMetrics.excess_harm_gain(regret_calibrated, regret_uncalibrated)
+            result[label] = {
+                "n_eval": len(indices),
+                "uncalibrated_spearman": self.ci_estimator.compute_spearman(real, synth)[0],
+                "calibrated_spearman": self.ci_estimator.compute_spearman(real, calibrated)[0],
+                "Reg@1_w": regret_calibrated,
+                "Reg@1_u": regret_uncalibrated,
+                "NormReg@1": EvaluationMetrics.norm_reg_at_1(real, calibrated, synth),
+                "Gain": excess["gain"],
+                "ExcessHarm": excess["excess_harm"],
+                "rank_analysis_uncalibrated": (
+                    self.metrics.compute_rank_preservation_with_guarantees(real, synth)
+                    if len(indices) >= 3 else None
+                ),
+                "rank_analysis_calibrated": (
+                    self.metrics.compute_rank_preservation_with_guarantees(real, calibrated)
+                    if len(indices) >= 3 else None
+                ),
+            }
+        return result
+
+    def _attach_pool_metadata(
+        self,
+        fold_result,
+        pool_metadata,
+        h_eval,
+        h_cal,
+        real_losses,
+        synth_losses,
+        calibrated_losses,
+    ):
+        """Attach reproducible pool identity and family-sliced metrics to a fold."""
+        family_metrics = self._family_metric_slices(
+            h_eval,
+            (
+                set(self.model_selector.FAMILIES)
+                if pool_metadata["regime"] == "random_mixed"
+                else {architecture.family for architecture in h_cal}
+            ),
+            real_losses,
+            synth_losses,
+            calibrated_losses,
+        )
+        fold_result.update({
+            "regime": pool_metadata["regime"],
+            "excluded_family": pool_metadata["excluded_family"],
+            "h_eval_ids": pool_metadata["h_eval_ids"],
+            "h_cal_ids": pool_metadata["h_cal_ids"],
+            "trained_architecture_ids": sorted(
+                set(pool_metadata["h_eval_ids"])
+                | (set(pool_metadata["h_cal_ids"]) if pool_metadata.get("h_cal_trained", True) else set())
+                | set(pool_metadata.get("extra_trained_cal_ids", []))
+            ),
+            "eval_pool_seed": pool_metadata["eval_pool_seed"],
+            "cal_seed": pool_metadata["cal_seed"],
+            "cv_seed": pool_metadata.get("cv_seed"),
+            "calibration_split_seed": pool_metadata.get("calibration_split_seed"),
+            "architecture_universe_seed": pool_metadata.get(
+                "architecture_universe_seed", self.pool_config.universe_seed
+            ),
+            "global_random_seed": RANDOM_SEED,
+            "eval_training_seeds": {
+                architecture.stable_id: self._pool_model_seed(
+                    architecture, "evaluation", pool_metadata.get("fold_idx", 0)
+                )
+                for architecture in h_eval
+            },
+            "cal_training_seeds": {
+                architecture.stable_id: self._pool_model_seed(
+                    architecture, "calibration", pool_metadata.get("fold_idx", 0)
+                )
+                for architecture in h_cal
+            },
+            "calibration_families": sorted({architecture.family for architecture in h_cal}),
+            "family_metrics": family_metrics,
+            "heldout_uncalibrated_spearman": family_metrics["heldout"]["uncalibrated_spearman"],
+            "heldout_calibrated_spearman": family_metrics["heldout"]["calibrated_spearman"],
+            "seen_uncalibrated_spearman": family_metrics["seen"]["uncalibrated_spearman"],
+            "seen_calibrated_spearman": family_metrics["seen"]["calibrated_spearman"],
+        })
+        if "loss_sort_candidate_training_seeds" in pool_metadata:
+            fold_result["loss_sort_candidate_ids"] = list(pool_metadata["loss_sort_candidate_training_seeds"])
+            fold_result["loss_sort_candidate_training_seeds"] = pool_metadata[
+                "loss_sort_candidate_training_seeds"
+            ]
+        if self.verbose:
+            u_eval, u_cal = self._get_architecture_universes()
+            trained_ids = set(fold_result["trained_architecture_ids"])
+            trained_counts = {
+                family: sum(a.family == family and a.stable_id in trained_ids for a in (*u_eval, *u_cal))
+                for family in self.model_selector.FAMILIES
+            }
+            skipped_counts = {
+                family: sum(a.family == family and a.stable_id not in trained_ids for a in (*u_eval, *u_cal))
+                for family in self.model_selector.FAMILIES
+            }
+            print(f"   trained by family={trained_counts}; skipped by family={skipped_counts}")
 
     def _init_calibration_registry(self, calibration_methods: List[str]) -> Dict[str, Any]:
         """
@@ -459,7 +714,7 @@ class ExperimentRunner:
 
     def run_kfold_calibration_experiment_perclass(self,
                                           n_folds: int = 5,
-                                          M_calibration: int = 10,
+                                          M_calibration: Optional[int] = None,
                                           synth_size_multiplier: float = 1.0,
                                           calib_test_ratio: float = 0.2,
                                           tune_synthetic: bool = False,
@@ -580,14 +835,14 @@ class ExperimentRunner:
         if self.verbose:
             print(f"\n[3/6] Setting up model architectures...")
         
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-        
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
         
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
         
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -647,13 +902,10 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
             
-            # Split architectures
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-            
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            # Build role-disjoint architecture pools for this fold.
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -683,7 +935,7 @@ class ExperimentRunner:
             # Train M_train models
             trained_m_train_models = []
             for config in architectures_M_train:
-                model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+                model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                 trained_m_train_models.append(model)
             
             # Fit calibrator
@@ -698,7 +950,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
             
             # Compute losses
@@ -776,6 +1028,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': self.calibrator.compute_weights_for_samples(y_synth)
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
             
             if self.verbose:
@@ -849,7 +1105,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
@@ -868,7 +1124,7 @@ class ExperimentRunner:
     
     def run_kfold_calibration_experiment(self,
                                               n_folds: int = 5,
-                                              M_calibration: int = 10,
+                                              M_calibration: Optional[int] = None,
                                               synth_size_multiplier: float = 1.0,
                                               calib_test_ratio: float = 0.2,
                                               tune_synthetic: bool = False,
@@ -1013,14 +1269,14 @@ class ExperimentRunner:
         if self.verbose:
             print(f"\n[3/6] Setting up model architectures...")
 
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
 
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
 
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -1084,13 +1340,10 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            # Split architectures
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            # Build role-disjoint architecture pools for this fold.
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -1120,7 +1373,7 @@ class ExperimentRunner:
             # Train M_train models (shared by every calibration method)
             trained_m_train_models = []
             for config in architectures_M_train:
-                model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+                model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                 trained_m_train_models.append(model)
 
             # --------------------------------------------------------
@@ -1141,7 +1394,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
 
             # Compute uncalibrated losses ONCE per model (method-independent)
@@ -1247,6 +1500,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': primary['per_sample_calibrated_losses'],
                 'weights': primary['weights'],
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, primary['calibrated_synth_losses'],
+            )
             fold_results.append(fold_result)
 
             if self.verbose:
@@ -1389,7 +1646,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'calibration_methods_used': calibration_methods,
             'fold_results': fold_results,
             'iteration_results': fold_results,
@@ -1537,7 +1794,7 @@ class ExperimentRunner:
 
     def run_kfold_kmm_calibration_experiment(self,
                                                 n_folds: int = 5,
-                                                M_calibration: int = 10,
+                                                M_calibration: Optional[int] = None,
                                                 synth_size_multiplier: float = 1.0,
                                                 calib_test_ratio: float = 0.2,
                                                 tune_synthetic: bool = False,
@@ -1614,12 +1871,13 @@ class ExperimentRunner:
             print(f"\n[3/6] Setting up model architectures...")
             print(f"   KMM config: kern={self.kmm_kern}, B={self.kmm_B}, eps={self.kmm_eps}, sigma={self.kmm_sigma}")
 
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
 
         if self.verbose:
             print(f"\n[4/6] Setting up {n_folds}-fold cross-validation...")
@@ -1675,11 +1933,9 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             fold_generator = self._train_generative_model_for_fold(
                 X_train_fold_proc, y_train_fold_proc,
@@ -1694,6 +1950,8 @@ class ExperimentRunner:
             else:
                 y_synth = y_synth.astype(float)
 
+            pool_meta["h_cal_trained"] = False
+
             # Fit KMM directly against the D_synth actually used for evaluation,
             # so weight/loss vectors stay aligned (unlike density calibration,
             # KMM needs no separate y_synth for weight computation).
@@ -1701,7 +1959,7 @@ class ExperimentRunner:
             fold_weights = kmm_calibrator.compute_weights_for_samples()
 
             trained_m_test_models = [
-                self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 for config in architectures_M_test
             ]
 
@@ -1743,7 +2001,7 @@ class ExperimentRunner:
                 print(f"\n   Uncalibrated rho: {uncalib_spearman:.3f}")
                 print(f"   KMM-calibrated rho: {calib_spearman:.3f}")
 
-            fold_results.append({
+            fold_result = {
                 'fold': fold_idx,
                 'model_names': fold_model_names,
                 'real_losses': fold_real_losses,
@@ -1759,7 +2017,12 @@ class ExperimentRunner:
                 'per_sample_synth_losses': fold_per_sample_synth,
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': fold_weights,
-            })
+            }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
+            fold_results.append(fold_result)
 
         uncalib_stats = self.ci_estimator.aggregate_ci_from_samples(all_uncalibrated_spearmans)
         calib_stats = self.ci_estimator.aggregate_ci_from_samples(all_calibrated_spearmans)
@@ -1796,7 +2059,7 @@ class ExperimentRunner:
             'synth_method': self.synth_method,
             'task_type': self.task_type,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'n_folds': n_folds,
             'fold_results': fold_results,
             'uncalibrated_stats': uncalib_stats,
@@ -1810,7 +2073,7 @@ class ExperimentRunner:
 
     def run_kfold_bpr_calibration_experiment(self,
                                              n_folds: int = 5,
-                                             M_calibration: int = 10,
+                                             M_calibration: Optional[int] = None,
                                              synth_size_multiplier: float = 1.0,
                                              calib_test_ratio: float = 0.2,
                                              tune_synthetic: bool = False,
@@ -1947,14 +2210,14 @@ class ExperimentRunner:
                 f"lambda={self.bpr_lambda_reg}, mu={self.bpr_mu}, tau={self.bpr_tau}"
             )
 
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
 
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
 
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -2014,13 +2277,10 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            # Split architectures
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-            
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            # Build role-disjoint architecture pools for this fold.
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -2050,7 +2310,7 @@ class ExperimentRunner:
             # Train M_train models
             trained_m_train_models = []
             for config in architectures_M_train:
-                model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+                model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                 trained_m_train_models.append(model)            
 
             # Fit BPR calibrator
@@ -2067,7 +2327,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
 
             # Compute losses
@@ -2145,6 +2405,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': bpr_calibrator.compute_weights_for_samples(y_synth)
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
 
             if self.verbose:
@@ -2218,7 +2482,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
@@ -2239,7 +2503,7 @@ class ExperimentRunner:
 
     def run_kfold_ppi_calibration_experiment(self,
                                              n_folds: int = 5,
-                                             M_calibration: int = 10,
+                                             M_calibration: Optional[int] = None,
                                              synth_size_multiplier: float = 1.0,
                                              calib_test_ratio: float = 0.2,
                                              tune_synthetic: bool = False,
@@ -2352,14 +2616,14 @@ class ExperimentRunner:
                 f"lambda_bounds={ppi_lambda_bounds}"
             )
 
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
 
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
 
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -2419,13 +2683,10 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            # Split architectures
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            # Build role-disjoint architecture pools for this fold.
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -2454,9 +2715,10 @@ class ExperimentRunner:
 
             # Train M_train models if annotator is needed
             trained_m_train_models = []
+            pool_meta["h_cal_trained"] = bool(ppi_use_annotator)
             if ppi_use_annotator:
                 for config in architectures_M_train:
-                    model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+                    model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                     trained_m_train_models.append(model)
 
             annotator_model = None
@@ -2489,7 +2751,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
 
             # Compute losses
@@ -2576,6 +2838,10 @@ class ExperimentRunner:
                 'weights': None,
                 'ppi_lambdas': fold_ppi_lambdas,
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
 
             if self.verbose:
@@ -2629,7 +2895,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
@@ -2650,7 +2916,7 @@ class ExperimentRunner:
 
     def run_kfold_density_calibration_experiment(self,
                                                  n_folds: int = 5,
-                                                 M_calibration: int = 10,
+                                                 M_calibration: Optional[int] = None,
                                                  synth_size_multiplier: float = 1.0,
                                                  calib_test_ratio: float = 0.2,
                                                  tune_synthetic: bool = False,
@@ -2777,14 +3043,14 @@ class ExperimentRunner:
                 f"learning_rate={self.density_xgb_learning_rate}"
             )
 
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        _, _, initial_pool_meta = self._build_model_pools(pool_regime, M_calibration, fold_idx=0)
+        M_calibration = initial_pool_meta["M_calibration"]
 
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
 
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -2861,13 +3127,10 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            # Split architectures
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-            shuffled_architectures = all_architectures.copy()
-            rng.shuffle(shuffled_architectures)
-
-            architectures_M_train = shuffled_architectures[:M_calibration]
-            architectures_M_test = shuffled_architectures[M_calibration:]
+            # Build role-disjoint architecture pools for this fold.
+            architectures_M_test, architectures_M_train, pool_meta = self._build_model_pools(
+                pool_regime, M_calibration, fold_idx
+            )
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -2895,6 +3158,8 @@ class ExperimentRunner:
             else:
                 y_synth = y_synth.astype(float)
 
+            pool_meta["h_cal_trained"] = False
+
             # Fit density calibrator
             density_calibrator.fit(
                 X_real=X_test_calib,
@@ -2905,7 +3170,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
 
             # Compute losses
@@ -2983,6 +3248,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': fold_weights
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
 
             if self.verbose:
@@ -3056,7 +3325,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
@@ -3077,7 +3346,7 @@ class ExperimentRunner:
     
     def run_kfold_loss_sort_calibration_experiment(self,
                                           n_folds: int = 5,
-                                          M_calibration: int = 10,
+                                          M_calibration: Optional[int] = None,
                                           synth_size_multiplier: float = 1.0,
                                           calib_test_ratio: float = 0.2,
                                           tune_synthetic: bool = False,
@@ -3200,14 +3469,14 @@ class ExperimentRunner:
         if self.verbose:
             print(f"\n[3/6] Setting up model architectures...")
         
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-        
-        if M_calibration >= n_total_models:
-            raise ValueError(f"M_calibration ({M_calibration}) must be < total architectures ({n_total_models})")
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = self._standard_pool_regime()
+        M_calibration, cal_candidates = self._loss_sort_candidates(pool_regime, M_calibration)
+        self._build_model_pools(pool_regime, 1, fold_idx=0)
         
         if self.verbose:
-            print(f"   Total: {n_total_models}, M_train: {M_calibration}, M_test: {n_total_models - M_calibration}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
         
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -3267,12 +3536,16 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
 
-            # Train ALL architectures on calib split; compute real losses to determine M_train / M_test split
+            h_eval_architectures, _, pool_meta = self._build_model_pools(
+                pool_regime, 1, fold_idx
+            )
+
+            # Loss-sort deliberately scores U_cal candidates before selecting H_cal.
             real_losses = {}
             trained_all_models  = {}
             
-            for config in all_architectures:
-                model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+            for config in cal_candidates:
+                model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                 
                 if var==True:
                     real_losses[config.name] = self.calibrator._compute_real_var(model, X_test_calib, y_test_calib)
@@ -3281,25 +3554,55 @@ class ExperimentRunner:
 
                 trained_all_models [config.name] = model
             
-            real_losses = dict(sorted(real_losses.items(), key=lambda x: x[1]))
-
-            print(real_losses)
+            tie_rng = np.random.default_rng(pool_meta["cal_seed"])
+            tie_breakers = {name: tie_rng.random() for name in real_losses}
+            ordered_names = sorted(real_losses, key=lambda name: (real_losses[name], tie_breakers[name]))
 
             head_num = M_calibration // 2
             tail_num = M_calibration - head_num
 
             if setting == 1:
-                m_train_names = list(real_losses.keys())[:head_num] + list(real_losses.keys())[-tail_num:]
-                m_test_names = list(real_losses.keys())[M_calibration:-M_calibration]
+                m_train_names = ordered_names[:head_num] + ordered_names[-tail_num:]
             elif setting == 2:
-                m_train_names = list(real_losses.keys())[:M_calibration]
-                m_test_names = list(real_losses.keys())[M_calibration:-M_calibration]
+                m_train_names = ordered_names[:M_calibration]
             elif setting == 3:
-                m_train_names = list(real_losses.keys())[-M_calibration:]
-                m_test_names = list(real_losses.keys())[M_calibration:-M_calibration]
+                m_train_names = ordered_names[-M_calibration:]
+            else:
+                raise ValueError(f"Unknown loss-sort setting '{setting}'. Expected 1, 2, or 3.")
 
+            if pool_regime.startswith("lofo_eval("):
+                excluded_family = pool_regime[len("lofo_eval("):-1]
+                selected_candidates = {a.name for a in cal_candidates if a.name in m_train_names}
+                if not any(a.family == excluded_family and a.name in selected_candidates for a in cal_candidates):
+                    required_name = next(name for name in ordered_names if next(
+                        a.family for a in cal_candidates if a.name == name
+                    ) == excluded_family)
+                    replacement_idx = 0 if setting == 3 else -1
+                    m_train_names[replacement_idx] = required_name
 
-            architectures_M_test = [c for c in all_architectures if c.name in set(m_test_names)]
+            architectures_M_train = [c for c in cal_candidates if c.name in set(m_train_names)]
+            architectures_M_test = h_eval_architectures
+            m_train_names = [a.name for a in architectures_M_train]
+            m_test_names = [a.name for a in architectures_M_test]
+            pool_meta["h_cal_ids"] = [a.stable_id for a in architectures_M_train]
+            pool_meta["M_calibration"] = len(architectures_M_train)
+            pool_meta["excluded_family"] = (
+                pool_regime[len("lofo_eval("):-1]
+                if pool_regime.startswith("lofo_eval(")
+                else pool_regime[len("lofo_cal("):-1]
+                if pool_regime.startswith("lofo_cal(")
+                else None
+            )
+            pool_meta["extra_trained_cal_ids"] = [
+                a.stable_id for a in cal_candidates if a.stable_id not in set(pool_meta["h_cal_ids"])
+            ]
+            pool_meta["loss_sort_candidate_training_seeds"] = {
+                architecture.stable_id: self._pool_model_seed(
+                    architecture, "calibration", fold_idx
+                )
+                for architecture in cal_candidates
+            }
+            assert_disjoint_pools(architectures_M_test, architectures_M_train)
             
             if self.verbose:
                 print(f"   M_train models: {m_train_names[:3]}... ({len(m_train_names)} total)")
@@ -3333,7 +3636,7 @@ class ExperimentRunner:
             )
             
             # Train M_test models
-            trained_m_test_models = [self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+            trained_m_test_models = [self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 for config in architectures_M_test
             ]
             
@@ -3412,6 +3715,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': self.calibrator.weights.copy()
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
             
             if self.verbose:
@@ -3485,7 +3792,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
@@ -3712,23 +4019,32 @@ class ExperimentRunner:
         if self.verbose:
             print(f"\n[3/6] Setting up model architectures...")
         
-        all_architectures = self.model_selector.get_model_architectures()
-        n_total_models = len(all_architectures)
-        
-        # Separate linear models (for calibration) from non-linear (for evaluation)
+        u_eval, u_cal = self._get_architecture_universes()
+        n_total_models = len(u_eval) + len(u_cal)
+        pool_regime = "lofo_eval(linear)"
         linear_model_names = self._get_model_names(method_name)
-        architectures_M_train = [a for a in all_architectures if a.name in linear_model_names]
-        architectures_M_test = [a for a in all_architectures if a.name not in linear_model_names]
-        
-        M_calibration = len(architectures_M_train)
+        architectures_M_train = [
+            architecture for architecture in u_cal
+            if architecture.family == "linear"
+            and (
+                method_name == "linear"
+                or architecture.name in linear_model_names
+                or any(architecture.name.startswith(f"{name}_cal_") for name in linear_model_names)
+            )
+        ]
+        M_calibration = M
         
         if M_calibration == 0:
             raise ValueError("No linear models found for calibration!")
-        if len(architectures_M_test) == 0:
-            raise ValueError("No non-linear models found for evaluation!")
+        if M_calibration > len(architectures_M_train):
+            raise ValueError(
+                f"M={M_calibration} exceeds the {len(architectures_M_train)} eligible "
+                "linear architectures in U_cal."
+            )
+        self._build_model_pools(pool_regime, 1, fold_idx=0)
         
         if self.verbose:
-            print(f"   Total: {n_total_models}, Linear (M_train): {M_calibration}, Non-linear (M_test): {len(architectures_M_test)}")
+            print(f"   Total: {n_total_models}, H_cal: {M_calibration}, H_eval: {self.pool_config.n_eval}")
         
         # ============================================================
         # [4] SETUP K-FOLD CROSS-VALIDATION
@@ -3788,14 +4104,15 @@ class ExperimentRunner:
                     random_state=CV_RANDOM_STATE + fold_idx
                 )
             
-            # Use pre-split linear (M_train) and non-linear (M_test) architectures
-
-            rng = np.random.RandomState(CV_RANDOM_STATE + fold_idx)
-
-            shuffled_architectures = architectures_M_train.copy()
-            rng.shuffle(shuffled_architectures)
-            
-            architectures_M_train = shuffled_architectures[:M]
+            architectures_M_test, _, pool_meta = self._build_model_pools(
+                pool_regime, 1, fold_idx
+            )
+            cal_rng = np.random.default_rng(pool_meta["cal_seed"])
+            cal_indices = cal_rng.choice(len(architectures_M_train), size=M, replace=False)
+            architectures_M_train = [architectures_M_train[index] for index in cal_indices]
+            pool_meta["h_cal_ids"] = [a.stable_id for a in architectures_M_train]
+            pool_meta["M_calibration"] = len(architectures_M_train)
+            pool_meta["excluded_family"] = "linear"
 
             m_train_names = [a.name for a in architectures_M_train]
             m_test_names = [a.name for a in architectures_M_test]
@@ -3825,7 +4142,7 @@ class ExperimentRunner:
             # Train M_train models
             trained_m_train_models = []
             for config in architectures_M_train:
-                model = self.model_selector.train_model(config, X_train_calib, y_train_calib)
+                model = self._train_pool_model(config, X_train_calib, y_train_calib, "calibration", fold_idx)
                 trained_m_train_models.append(model)
             
             # Fit calibrator
@@ -3840,7 +4157,7 @@ class ExperimentRunner:
             # Train M_test models
             trained_m_test_models = []
             for config in architectures_M_test:
-                model = self.model_selector.train_model(config, X_train_fold_proc, y_train_fold_proc)
+                model = self._train_pool_model(config, X_train_fold_proc, y_train_fold_proc, "evaluation", fold_idx)
                 trained_m_test_models.append(model)
             
             # Compute losses
@@ -3918,6 +4235,10 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': fold_per_sample_calib,
                 'weights': self.calibrator.weights.copy()
             }
+            self._attach_pool_metadata(
+                fold_result, pool_meta, architectures_M_test, architectures_M_train,
+                fold_real_losses, fold_synth_losses, fold_calib_losses,
+            )
             fold_results.append(fold_result)
             
             if self.verbose:
@@ -3991,7 +4312,7 @@ class ExperimentRunner:
             'task_type': self.task_type,
             'n_folds': n_folds,
             'M_calibration': M_calibration,
-            'n_evaluation_models': n_total_models - M_calibration,
+            'n_evaluation_models': self.pool_config.n_eval,
             'fold_results': fold_results,
             'iteration_results': fold_results,  # Backward compatibility
             'uncalibrated_stats': uncalib_stats,
