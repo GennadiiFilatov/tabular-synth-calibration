@@ -908,7 +908,7 @@ class ExperimentRunner:
             shap_plot_types: SHAP plot types
             shap_max_display: Max features for SHAP plots
             calibration_methods: Which calibration methods to fit and compare
-                in this single run. Subset of {"constrained", "bpr", "density",
+                in this single run. Subset of {"alignment" (alias "constrained"), "bpr", "density",
                 "kmm"}. Defaults to all four. All methods reuse exactly the
                 same M_train models, D_synth and D_test_calib within a fold,
                 so their resulting weight vectors are directly comparable.

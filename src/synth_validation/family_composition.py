@@ -40,7 +40,7 @@ from .utils import CV_RANDOM_STATE
 
 # Only these calibration methods expose a per-sample loss matrix over H_cal,
 # so only these are meaningfully affected by the family composition of H_cal.
-_MODEL_LOSS_BASED_METHODS = ("alignment", "bpr")
+_MODEL_LOSS_BASED_METHODS = ("alignment", "constrained", "bpr")
 
 
 def _regime_seed(base_seed: int, fold_idx: int, regime_name: str) -> int:
@@ -346,7 +346,7 @@ def run_family_composition_experiment(
             to the fold's held-out test size.
         calib_test_ratio: Fraction of fold-train data held out for fitting
             the calibrator against real losses.
-        calibration_method: One of "alignment" or "bpr" (methods that use a
+        calibration_method: One of "alignment", "constrained" (alias), or "bpr" (methods that use a
             per-model loss matrix over H_cal; "density"/"kmm" are covariate-
             only and thus insensitive to H_cal's family composition).
         random_state: Base random seed (folds, calib splits, and per-regime
@@ -407,7 +407,7 @@ def run_mcal_sweep_experiment(
             to the fold's held-out test size.
         calib_test_ratio: Fraction of fold-train data held out for fitting
             the calibrator against real losses.
-        calibration_method: One of "alignment" or "bpr".
+        calibration_method: One of "alignment", "constrained" (alias), or "bpr".
         random_state: Base random seed.
 
     Returns:
