@@ -517,8 +517,9 @@ def run_mcal_sweep_experiment(
     n_folds: int = 5,
     synth_size_multiplier: float = 1.0,
     calib_test_ratio: float = 0.2,
-    calibration_method: str = "alignment",
+    calibration_method: Optional[str] = None,
     random_state: int = CV_RANDOM_STATE,
+    calibration_methods: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Measure how the SIZE of H_cal affects calibration quality.
 
@@ -540,7 +541,8 @@ def run_mcal_sweep_experiment(
             to the fold's held-out test size.
         calib_test_ratio: Fraction of fold-train data held out for fitting
             the calibrator against real losses.
-        calibration_method: One method to fit for every sweep value.
+        calibration_method: Backward-compatible single-method selector.
+        calibration_methods: Methods to fit on the same fold draw and nested pools.
         random_state: Base random seed.
 
     Returns:
@@ -550,6 +552,15 @@ def run_mcal_sweep_experiment(
     """
     if families is None:
         families = list(runner.model_selector.FAMILIES)
+    if calibration_methods is not None and calibration_method is not None:
+        raise ValueError("Pass calibration_methods or calibration_method, not both.")
+    methods = (
+        list(dict.fromkeys(calibration_methods))
+        if calibration_methods is not None
+        else [calibration_method or "alignment"]
+    )
+    if not methods:
+        raise ValueError("calibration_methods must contain at least one method.")
 
     pool_seed_name = (
         f"mcal_sweep:{runner.dataset_name}:{','.join(sorted(set(families)))}"
@@ -569,6 +580,6 @@ def run_mcal_sweep_experiment(
         n_folds=n_folds,
         synth_size_multiplier=synth_size_multiplier,
         calib_test_ratio=calib_test_ratio,
-        calibration_methods=[calibration_method],
+        calibration_methods=methods,
         random_state=random_state,
     )

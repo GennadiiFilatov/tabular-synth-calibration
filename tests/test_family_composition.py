@@ -280,6 +280,30 @@ def test_public_mcal_sweep_returns_nested_calibration_pools():
             assert pools[larger][:smaller] == pools[smaller]
 
 
+def test_public_mcal_sweep_shares_draw_across_methods_and_sizes():
+    runner = _LifecycleRunner()
+    methods = [
+        "alignment", "bpr", "kmm", "density",
+        "kmm_alignment_sum", "kmm_alignment_joint",
+    ]
+    result = run_mcal_sweep_experiment(
+        runner,
+        M_calibration_values=[1, 2],
+        n_folds=2,
+        calibration_methods=methods,
+    )
+
+    assert len(result) == 2 * 2 * len(methods)
+    assert result.groupby("fold")["synthetic_draw_id"].nunique().eq(1).all()
+    for _, fold_rows in result.groupby("fold"):
+        for _, size_rows in fold_rows.groupby("M_calibration"):
+            assert len({tuple(ids) for ids in size_rows["h_eval_ids"]}) == 1
+            assert len({tuple(ids) for ids in size_rows["h_cal_ids"]}) == 1
+
+    assert sum(record["method"] == "density" for record in runner.fit_records) == 2
+    assert sum(record["method"] == "kmm" for record in runner.fit_records) == 2
+
+
 @pytest.mark.parametrize(
     "regime,expected_absent_role,expected_present_role",
     [
