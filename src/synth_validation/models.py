@@ -13,9 +13,11 @@ The pool contains 65 configurations per task type.
 """
 
 import itertools
+import hashlib
+import json
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass
 from collections import defaultdict
 
@@ -54,6 +56,9 @@ class ModelConfig:
     model_class: Any
     params: Dict[str, Any]
     family: str = "unknown"  # 'xgboost' | 'random_forest' | 'mlp' - used by LOFO splits
+    task_type: str = ""
+    config_key: str = ""
+    stable_id: str = ""
 
 
 class ModelSelectionFramework:
@@ -103,18 +108,206 @@ class ModelSelectionFramework:
     def get_model_architectures(self) -> List[ModelConfig]:
         """Get the K=65 model pool (linear 15 + XGBoost 20 + RF 15 + MLP 15)."""
         if self.task_type == 'regression':
-            return (
+            architectures = (
                 self._get_linear_architectures_regression()
                 + self._get_xgboost_architectures_regression()
                 + self._get_random_forest_architectures_regression()
                 + self._get_mlp_architectures_regression()
             )
-        return (
-            self._get_linear_architectures_classification()
-            + self._get_xgboost_architectures_classification()
-            + self._get_random_forest_architectures_classification()
-            + self._get_mlp_architectures_classification()
+        else:
+            architectures = (
+                self._get_linear_architectures_classification()
+                + self._get_xgboost_architectures_classification()
+                + self._get_random_forest_architectures_classification()
+                + self._get_mlp_architectures_classification()
+            )
+        for architecture in architectures:
+            architecture.task_type = self.task_type
+            architecture.config_key, architecture.stable_id = self._architecture_identity(
+                architecture.family,
+                self.task_type,
+                architecture.model_class,
+                architecture.params,
+            )
+        self._validate_unique_architecture_ids(architectures)
+        return architectures
+
+    @staticmethod
+    def _canonical_config_value(value: Any) -> Any:
+        """Convert hyperparameter values to type-stable JSON-compatible values."""
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, bool):
+            return {"bool": value}
+        if isinstance(value, int):
+            return {"int": str(value)}
+        if isinstance(value, float):
+            if not np.isfinite(value):
+                raise ValueError(f"Non-finite hyperparameter cannot be canonicalized: {value}.")
+            normalized = 0.0 if value == 0.0 else value
+            return {"float": normalized.hex()}
+        if value is None or isinstance(value, str):
+            return value
+        if isinstance(value, tuple):
+            return {"tuple": [ModelSelectionFramework._canonical_config_value(item) for item in value]}
+        if isinstance(value, list):
+            return {"list": [ModelSelectionFramework._canonical_config_value(item) for item in value]}
+        if isinstance(value, dict):
+            return {
+                str(key): ModelSelectionFramework._canonical_config_value(item)
+                for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            }
+        return {"repr": repr(value)}
+
+    @classmethod
+    def _architecture_identity(
+        cls,
+        family: str,
+        task_type: str,
+        model_class: Any,
+        params: Dict[str, Any],
+    ) -> Tuple[str, str]:
+        config = {
+            "family": family,
+            "task_type": task_type,
+            "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
+            "params": {key: value for key, value in params.items() if key != "random_state"},
+        }
+        config_key = json.dumps(
+            cls._canonical_config_value(config),
+            sort_keys=True,
+            separators=(",", ":"),
         )
+        stable_id = hashlib.sha256(config_key.encode("utf-8")).hexdigest()
+        return config_key, stable_id
+
+    @staticmethod
+    def _validate_unique_architecture_ids(architectures: List[ModelConfig]) -> None:
+        config_keys = [architecture.config_key for architecture in architectures]
+        if len(config_keys) != len(set(config_keys)):
+            raise ValueError("Architecture registry contains duplicate config_key values.")
+
+    @staticmethod
+    def _mutate_architecture_params(
+        params: Dict[str, Any], rng: np.random.Generator
+    ) -> Dict[str, Any]:
+        mutated = params.copy()
+        tunable = [
+            key for key in (
+                "C", "alpha", "l1_ratio", "n_estimators", "max_depth",
+                "min_samples_leaf", "learning_rate", "subsample",
+                "colsample_bytree", "hidden_layer_sizes",
+            )
+            if key in mutated
+        ]
+        if not tunable:
+            return mutated
+
+        key = str(rng.choice(tunable))
+        value = mutated[key]
+        if key in {"C", "alpha"}:
+            mutated[key] = float(value) * float(rng.choice([0.2, 0.5, 2.0, 5.0]))
+        elif key == "l1_ratio":
+            choices = [0.1, 0.25, 0.5, 0.75, 0.9]
+            choices.remove(value) if value in choices else None
+            mutated[key] = float(rng.choice(choices))
+        elif key == "n_estimators":
+            mutated[key] = int(value) + int(rng.choice([25, 50, 100, 150]))
+        elif key == "max_depth":
+            choices = [3, 5, 7, 9, 12, 16]
+            if value is None:
+                choices.append(20)
+            else:
+                choices.remove(value) if value in choices else None
+                if "colsample_bytree" not in mutated:
+                    choices.append(None)
+            mutated[key] = choices[int(rng.integers(len(choices)))]
+        elif key == "min_samples_leaf":
+            choices = [1, 2, 3, 5, 10, 20]
+            choices.remove(value) if value in choices else None
+            mutated[key] = int(rng.choice(choices))
+        elif key == "learning_rate":
+            choices = [0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3]
+            choices.remove(value) if value in choices else None
+            mutated[key] = float(rng.choice(choices))
+        elif key in {"subsample", "colsample_bytree"}:
+            choices = [0.6, 0.7, 0.8, 0.9, 1.0]
+            choices.remove(value) if value in choices else None
+            mutated[key] = float(rng.choice(choices))
+        elif key == "hidden_layer_sizes":
+            layers = list(value)
+            layer_idx = int(rng.integers(len(layers)))
+            scale = float(rng.choice([0.5, 1.5, 2.0]))
+            layers[layer_idx] = max(8, int(round(layers[layer_idx] * scale / 8) * 8))
+            mutated[key] = tuple(layers)
+        return mutated
+
+    def get_architecture_universes(
+        self, family_pool_size: int = 25, seed: int = RANDOM_SEED
+    ) -> Tuple[List[ModelConfig], List[ModelConfig]]:
+        """Build disjoint, family-balanced evaluation and calibration universes.
+
+        Per family, the legacy configurations (hyperparameters unchanged) are
+        topped up to ``2 * family_pool_size`` unique configurations by
+        deterministic mutation, then randomly partitioned into the two
+        universes. Disjointness is by configuration, not by hyperparameter
+        distance; out-of-region transfer is tested with family-level LOFO.
+        """
+        if family_pool_size <= 0:
+            raise ValueError(f"family_pool_size must be positive, got {family_pool_size}.")
+
+        legacy_architectures = self.get_model_architectures()
+        rng = np.random.default_rng(seed)
+        u_eval: List[ModelConfig] = []
+        u_cal: List[ModelConfig] = []
+        used_ids = set()
+
+        for family in self.FAMILIES:
+            family_configs = [a for a in legacy_architectures if a.family == family]
+            total_capacity = 2 * family_pool_size
+            if len(family_configs) > total_capacity:
+                indices = np.sort(rng.choice(len(family_configs), size=total_capacity, replace=False))
+                family_configs = [family_configs[index] for index in indices]
+
+            base_configs = list(family_configs)
+            used_ids.update(a.config_key for a in family_configs)
+            attempts = 0
+            while len(family_configs) < total_capacity:
+                attempts += 1
+                if attempts > 10000:
+                    raise ValueError(
+                        f"Could not generate {total_capacity} unique configurations "
+                        f"for family '{family}'."
+                    )
+                base = base_configs[int(rng.integers(len(base_configs)))]
+                params = self._mutate_architecture_params(base.params, rng)
+                config_key, stable_id = self._architecture_identity(
+                    family, self.task_type, base.model_class, params
+                )
+                if config_key in used_ids:
+                    continue
+                used_ids.add(config_key)
+                family_configs.append(ModelConfig(
+                    name=f"{base.name}_gen_{stable_id[:8]}",
+                    model_class=base.model_class,
+                    params=params,
+                    family=family,
+                    task_type=self.task_type,
+                    config_key=config_key,
+                    stable_id=stable_id,
+                ))
+
+            order = rng.permutation(total_capacity)
+            u_eval.extend(family_configs[index] for index in order[:family_pool_size])
+            u_cal.extend(family_configs[index] for index in order[family_pool_size:])
+
+        self._validate_unique_architecture_ids(u_eval)
+        self._validate_unique_architecture_ids(u_cal)
+        eval_ids = {a.config_key for a in u_eval}
+        cal_ids = {a.config_key for a in u_cal}
+        if eval_ids & cal_ids:
+            raise ValueError("U_eval and U_cal overlap by config_key.")
+        return u_eval, u_cal
 
     def get_architectures_by_family(self, family: str) -> List[ModelConfig]:
         """Return only the architectures belonging to one family (for LOFO splits)."""
