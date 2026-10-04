@@ -31,7 +31,9 @@ from .utils import CV_RANDOM_STATE, RANDOM_SEED
 
 # Only these calibration methods expose a per-sample loss matrix over H_cal,
 # so only these are meaningfully affected by the family composition of H_cal.
-_MODEL_LOSS_BASED_METHODS = ("alignment", "constrained", "bpr")
+_MODEL_LOSS_BASED_METHODS = (
+    "alignment", "constrained", "bpr", "kmm_alignment_sum", "kmm_alignment_joint",
+)
 
 
 def _regime_seed(base_seed: int, fold_idx: int, regime_name: str) -> int:

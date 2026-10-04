@@ -22,6 +22,7 @@ from .data_loader import DataLoader
 from .generation import SyntheticDataGenerator
 from .models import ModelSelectionFramework
 from .pooling import PoolConfig, assert_disjoint_pools, build_pools
+from .kmm_alignment import KMMAlignmentCalibrator
 from .confidence import ConfidenceIntervalEstimator
 from .metrics import EvaluationMetrics
 from .utility_decomposition import (
@@ -83,6 +84,7 @@ class ExperimentRunner:
                  kmm_max_real_ref: int = 2000,
                  kmm_max_synth_ref: int = 2000,
                  pool_config: Optional[PoolConfig] = None,
+                 kmm_alignment_config: Optional[Dict[str, Any]] = None,
                  ) -> None:
         """
         Initialize experiment runner.
@@ -142,6 +144,7 @@ class ExperimentRunner:
         self.density_xgb_n_jobs = density_xgb_n_jobs
         self.density_random_state = density_random_state
         self.pool_config = pool_config or PoolConfig()
+        self.kmm_alignment_config = dict(kmm_alignment_config or {})
         self._architecture_universes = None
 
         self._last_kmm_calibrator = None
@@ -453,7 +456,10 @@ class ExperimentRunner:
             self._calibrator_registry = {}
         registry = self._calibrator_registry
 
-        supported = {"alignment", "constrained", "bpr", "density", "kmm"}
+        supported = {
+            "alignment", "constrained", "bpr", "density", "kmm",
+            "kmm_alignment_sum", "kmm_alignment_joint",
+        }
         unknown = set(calibration_methods) - supported
         if unknown:
             raise ValueError(
@@ -500,6 +506,15 @@ class ExperimentRunner:
                     loss_type=self.loss_type,
                 )
 
+            elif method in {"kmm_alignment_sum", "kmm_alignment_joint"}:
+                registry[method] = KMMAlignmentCalibrator(
+                    variant=method[len("kmm_alignment_"):],
+                    config=getattr(self, "kmm_alignment_config", None),
+                    verbose=self.verbose,
+                    task_type=self.task_type,
+                    loss_type=self.loss_type,
+                )
+
             elif method == "kmm":
                 registry[method] = SyntheticKMMCalibration(
                     kern=self.kmm_kern,
@@ -531,7 +546,7 @@ class ExperimentRunner:
         same X_synth/y_synth, same X_real_val/y_real_val) so that all methods
         use the same model and data inputs within a fold.
         """
-        if method in ("alignment", "constrained", "bpr"):
+        if method in ("alignment", "constrained", "bpr", "kmm_alignment_sum", "kmm_alignment_joint"):
             calibrator.fit(
                 calibration_models=calibration_models,
                 X_synth=X_synth,
