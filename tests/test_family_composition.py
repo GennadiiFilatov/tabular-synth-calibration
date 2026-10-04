@@ -56,6 +56,9 @@ class _FakeArchitecture:
 class _FakeModelSelector:
     FAMILIES = FAMILIES
 
+    def __init__(self, per_family=3):
+        self.per_family = per_family
+
     def get_model_architectures(self):
         return [
             _FakeArchitecture(
@@ -64,31 +67,36 @@ class _FakeModelSelector:
             )
             for role in ("eval", "cal")
             for family in FAMILIES
-            for index in range(3)
+            for index in range(self.per_family)
         ]
 
 
 class _FakeRunner:
-    def __init__(self):
-        self.model_selector = _FakeModelSelector()
+    def __init__(self, per_family=3):
+        self.model_selector = _FakeModelSelector(per_family=per_family)
         self.verbose = False
-        self.pool_config = PoolConfig(family_pool_size=3, n_eval=4, M_calibration=2)
+        self.dataset_name = "fake_dataset"
+        self.pool_config = PoolConfig(
+            family_pool_size=per_family, n_eval=4, M_calibration=2
+        )
 
     def _get_architecture_universes(self):
         architectures = self.model_selector.get_model_architectures()
-        return architectures[:12], architectures[12:]
+        midpoint = len(architectures) // 2
+        return architectures[:midpoint], architectures[midpoint:]
 
     def _build_model_pools(self, regime, m_cal, fold_idx, primary_h_eval=None, cal_seed=None):
         u_eval, u_cal = self._get_architecture_universes()
         return build_pools(
-            u_eval, u_cal, regime, 4, m_cal, 0,
+            u_eval, u_cal, regime, self.pool_config.n_eval, m_cal, 0,
             fold_idx if cal_seed is None else cal_seed, FAMILIES,
             primary_h_eval=primary_h_eval,
         )
 
 
 class _LifecycleModelSelector(_FakeModelSelector):
-    def __init__(self):
+    def __init__(self, per_family=3):
+        super().__init__(per_family=per_family)
         self.training_ids = []
         self.family_by_id = {
             architecture.stable_id: architecture.family
@@ -137,10 +145,12 @@ class _LifecycleGenerator:
 
 
 class _LifecycleRunner(_FakeRunner):
-    def __init__(self):
-        super().__init__()
-        self.model_selector = _LifecycleModelSelector()
-        self.pool_config = PoolConfig(family_pool_size=3, n_eval=4, M_calibration=2)
+    def __init__(self, per_family=3):
+        super().__init__(per_family=per_family)
+        self.model_selector = _LifecycleModelSelector(per_family=per_family)
+        self.pool_config = PoolConfig(
+            family_pool_size=per_family, n_eval=4, M_calibration=2
+        )
         self.data_loader = _LifecycleDataLoader()
         self.calibrator = _LifecycleCalibrator()
         self.ci_estimator = SimpleNamespace(compute_spearman=lambda left, right: (0.25, 0.5))
@@ -233,6 +243,30 @@ def test_mcal_sweep_raises_when_pool_is_too_small():
             families=["linear"],  # pool size 3
             n_folds=2,
         )
+
+
+def test_public_mcal_sweep_returns_nested_calibration_pools():
+    runner = _LifecycleRunner(per_family=25)
+    runner.pool_config = PoolConfig(
+        family_pool_size=25, n_eval=8, M_calibration=50, cal_seed=17
+    )
+    sizes = [5, 10, 15, 20, 25, 30, 50]
+
+    result = run_mcal_sweep_experiment(
+        runner,
+        M_calibration_values=sizes,
+        n_folds=2,
+        random_state=23,
+    )
+
+    assert set(result["M_calibration"]) == set(sizes)
+    for _, fold_rows in result.groupby("fold"):
+        pools = {
+            int(row.M_calibration): row.h_cal_ids
+            for row in fold_rows.itertuples()
+        }
+        for smaller, larger in zip(sizes, sizes[1:]):
+            assert pools[larger][:smaller] == pools[smaller]
 
 
 @pytest.mark.parametrize(

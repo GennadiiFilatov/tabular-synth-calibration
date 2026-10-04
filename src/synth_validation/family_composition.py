@@ -165,6 +165,7 @@ def _run_regimes(
             "M_calibration": m_cal,
             "pool_regime": pool_regime,
             "n_h_cal_pool": pool_size,
+            "pool_seed_name": spec.get("pool_seed_name", name),
         }
 
     if not valid_regimes:
@@ -252,7 +253,8 @@ def _run_regimes(
 
         for regime_name, regime in valid_regimes.items():
             m_cal = regime["M_calibration"]
-            pool_seed = _regime_seed(runner.pool_config.cal_seed, fold_idx, regime_name)
+            seed_name = regime.get("pool_seed_name", regime_name)
+            pool_seed = _regime_seed(runner.pool_config.cal_seed, fold_idx, seed_name)
             h_eval_architectures, h_cal_architectures, pool_meta = runner._build_model_pools(
                 regime["pool_regime"], m_cal, fold_idx,
                 primary_h_eval=primary_h_eval,
@@ -507,8 +509,15 @@ def run_mcal_sweep_experiment(
     if families is None:
         families = list(runner.model_selector.FAMILIES)
 
+    pool_seed_name = (
+        f"mcal_sweep:{runner.dataset_name}:{','.join(sorted(set(families)))}"
+    )
     regimes = {
-        f"M{m}": {"families": list(families), "M_calibration": m}
+        f"M{m}": {
+            "families": list(families),
+            "M_calibration": m,
+            "pool_seed_name": pool_seed_name,
+        }
         for m in M_calibration_values
     }
 
