@@ -76,6 +76,7 @@ tabular-synth-calibration/
 │   └── utils.py           # Shared utilities
 ├── notebooks/
 │   ├── gan_models/        # Pretrained generative model checkpoints
+│   ├── family_dependency_experiment.ipynb  # Family-composition & M_calibration-sweep experiments
 │   └── *.ipynb            # Experiment notebooks (Parts 1–3)
 ├── tests/
 │   └── test_family_composition.py
@@ -141,6 +142,21 @@ Each task builds disjoint `U_eval` and `U_cal` architecture universes with 100 c
 - `run_family_composition_experiment` — supports `random_mixed`, `LOFO_cal(f)`, and `LOFO_eval(f)` with fixed evaluator pools and metrics split by seen versus held-out families. Explicit single-family compositions remain available when their U_cal capacity supports `M_calibration`.
 - `run_mcal_sweep_experiment` — fixes the family composition of `H_cal` (default: all families) and sweeps the calibration pool size `M_calibration`.
 
+The loss-sort experiment preserves its candidate-ranking procedure within `U_cal`; that method intentionally scores unselected U_cal candidates before choosing `H_cal`. Other experiments train only the selected H_eval and H_cal architectures.
+
+Available experiment notebooks:
+- `notebooks/family_dependency_group1_regression.ipynb` — Regression datasets (`concrete_strength`, `california_housing`, `abalone`, `diabetes_regression`)
+- `notebooks/family_dependency_group2_classification_a.ipynb` — Classification group A (`diabetes`, `german_credit`, `heart_disease`)
+- `notebooks/family_dependency_group3_classification_b.ipynb` — Classification group B (`mushroom`, `obesity`, `wine_quality`)
+- `notebooks/family_dependency_experiment.ipynb` — Single-dataset demo (`concrete_strength` / CTGAN)
+
+## Loss-space KMM
+
+- Run `pytest tests/test_kmm_loss.py tests/test_kmm_alignment.py` for focused checks.
+- Open `experiments/kmm_loss_space.ipynb` in Colab and run all cells (FAST mode is enabled by default).
+- The notebook generates shifted synthetic classification data and caches fitted models/loss matrices in `cache/`.
+- CSV results are written to `results/`; plots are written to `figures/`.
+- Set `FAST=False, FULL=True` in the notebook config cell to enable larger sweeps and ablations.
 
 ---
 
