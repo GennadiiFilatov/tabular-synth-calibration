@@ -203,6 +203,9 @@ def _parse_regime(regime: str, families: Sequence[str]) -> Tuple[str, str]:
     elif regime.startswith("lofo_eval(") and regime.endswith(")"):
         family = regime[len("lofo_eval("):-1]
         kind = "lofo_eval"
+    elif regime.startswith("eval_only(") and regime.endswith(")"):
+        family = regime[len("eval_only("):-1]
+        kind = "eval_only"
     elif regime.startswith("lofo_"):
         family = regime[len("lofo_"):]
         kind = "lofo_cal"
@@ -280,6 +283,8 @@ def build_pools(
     eval_families = list(family_universe)
     if kind == "lofo_eval":
         eval_families.remove(excluded_family)
+    elif kind == "eval_only":
+        eval_families = [excluded_family]
     if primary_h_eval is not None:
         h_eval = list(primary_h_eval)
         primary_keys = [architecture.config_key for architecture in h_eval]
@@ -292,12 +297,12 @@ def build_pools(
             raise ValueError("primary_h_eval contains duplicate config_key values.")
         if not set(primary_keys) <= eval_keys:
             raise ValueError("primary_h_eval contains configurations outside U_eval.")
-        missing_families = set(family_universe) - {architecture.family for architecture in h_eval}
+        missing_families = set(eval_families) - {architecture.family for architecture in h_eval}
         if missing_families:
             raise ValueError(
                 f"primary_h_eval is missing required families: {sorted(missing_families)}."
             )
-    if primary_h_eval is not None and kind != "lofo_eval":
+    if primary_h_eval is not None and kind not in ("lofo_eval", "eval_only"):
         h_eval = list(primary_h_eval)
     else:
         eval_rng = np.random.default_rng(eval_pool_seed)
@@ -363,6 +368,8 @@ def build_pools(
         excluded_family in eval_families_present or excluded_family not in cal_families_present
     ):
         raise ValueError(f"Family-exclusion invariant failed for regime '{regime}'.")
+    if kind == "eval_only" and eval_families_present != {excluded_family}:
+        raise ValueError(f"Eval-only invariant failed for regime '{regime}'.")
 
     distance_ranges = _parameter_ranges((*u_eval, *u_cal))
     metadata = {
