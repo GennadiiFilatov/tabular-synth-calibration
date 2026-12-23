@@ -7,14 +7,14 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from typing import Dict, List, Any, Optional, Tuple
-from scipy.optimize import minimize, Bounds
 import cvxpy as cp
-from cvxopt import matrix, solvers
 from xgboost import XGBClassifier
+from scipy.special import logsumexp
 from .kernel_registry import KernelSpec, make_kernel, resolve_bandwidth
+from .metrics import sample_losses
 
-MAX_LOG_LOSS = 5.0
 logger = logging.getLogger(__name__)
+SOLVER = "CLARABEL"
 
 class SyntheticDataCalibrator:
     """
@@ -131,55 +131,7 @@ class SyntheticDataCalibrator:
 
     def _compute_sample_losses(self, model, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
         """Compute per-sample losses for a model."""
-        n_samples = len(X)
-        y_arr = y.values if hasattr(y, 'values') else np.array(y)
-
-        if self.loss_type == 'log_loss':
-            if not hasattr(model, "predict_proba"):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            try:
-                proba = model.predict_proba(X)
-            except (ValueError, RuntimeError):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            if np.any(np.isnan(proba)):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            classes = model.classes_
-            eps = 1e-15
-            proba = np.clip(proba, eps, 1 - eps)
-
-            sample_losses = np.full(n_samples, -np.log(eps), dtype=np.float64)
-
-            for i in range(n_samples):
-                true_label = y_arr[i]
-                class_idx = np.where(classes == true_label)[0]
-                if len(class_idx) == 0:
-                    continue
-                sample_losses[i] = -np.log(proba[i, class_idx[0]])
-            
-            sample_losses = np.clip(sample_losses, 0.0, MAX_LOG_LOSS)
-
-            return sample_losses
-
-        elif self.loss_type == 'accuracy':
-            preds = model.predict(X)
-            return (preds != y_arr).astype(np.float64)
-
-        elif self.loss_type == 'mse':
-            preds = model.predict(X)
-            return ((preds - y_arr) ** 2).astype(np.float64)
-
-        elif self.loss_type == 'mae':
-            preds = model.predict(X)
-            return np.abs(preds - y_arr).astype(np.float64)
-
-        else:
-            raise ValueError(f"Unknown loss_type: {self.loss_type}")
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
 
     def _compute_real_loss(self, model, X_real: pd.DataFrame, y_real: pd.Series) -> float:
         """Compute average loss on real validation data."""
@@ -200,7 +152,7 @@ class SyntheticDataCalibrator:
         
         Solves:
             w = argmin ||l_r - L^T @ w||^2 + λ||w||^2
-            s.t. w >= 0
+            s.t. w >= 0, sum(w) = 1
         """
         if self.cl_type != 'per_class':
             N = len(X_synth)
@@ -229,7 +181,7 @@ class SyntheticDataCalibrator:
             self.loss_matrix = L
             self.real_losses = l_r
             
-            w_opt, opt_result = self._solve_constrained_optimization(L, l_r)
+            w_opt, opt_result = self._solve_alignment_optimization(L, l_r)
             
             self.weights = w_opt
             self.optimization_result = opt_result
@@ -299,7 +251,7 @@ class SyntheticDataCalibrator:
                     if self.verbose:
                         print(f"synth_loss_mean={np.mean(L[:, m]):.4f}, real_loss={l_r[m]:.4f}")
                 
-                w_opt, opt_result = self._solve_constrained_optimization(L, l_r)
+                w_opt, opt_result = self._solve_alignment_optimization(L, l_r)
                 
                 self.weights[group_label] = w_opt
                 self.sample_indices[group_label] = synth_indices
@@ -318,46 +270,27 @@ class SyntheticDataCalibrator:
 
 
 
-    def _solve_constrained_optimization(self, L: np.ndarray, l_r: np.ndarray) -> Tuple[np.ndarray, Any]:
-        """Solve the constrained optimization problem."""
-        N, M = L.shape
-        
-        def objective(w):
-            residual = l_r - L.T @ w
-            return np.sum(residual ** 2) + self.lambda_reg * np.sum(w ** 2)
-        
-        def gradient(w):
-            return 2 * (L @ L.T @ w - L @ l_r + self.lambda_reg * w)
-        
-        def callback(xk):
-            loss = objective(xk)
-            loss_history.append(loss)
-        
-        w0 = np.ones(N) / N
-
-        loss_history = []
-
-        result = minimize(
-            objective, w0,
-            method='L-BFGS-B',
-            jac=gradient,
-            bounds=Bounds(lb=0.0, ub=1.0),
-            callback=callback,
-            options={
-                'maxiter': 15000,
-                'ftol': 1e-10,
-                'gtol': 1e-8,
-                'disp': False
-            }
+    def _solve_alignment_optimization(self, L: np.ndarray, l_r: np.ndarray) -> Tuple[np.ndarray, Any]:
+        """Solve the alignment objective over the probability simplex."""
+        N, _ = L.shape
+        weights = cp.Variable(N)
+        objective = cp.sum_squares(l_r - L.T @ weights) + self.lambda_reg * cp.sum_squares(weights)
+        problem = cp.Problem(
+            cp.Minimize(objective),
+            [weights >= 0.0, cp.sum(weights) == 1.0],
         )
-
-        plt.semilogy(loss_history)
-        plt.xlabel('Iteration')
-        plt.ylabel('Loss (log scale)')
-        plt.grid(True)
-        plt.show()
-        
-        return result.x, result
+        problem.solve(solver=SOLVER)
+        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) or weights.value is None:
+            raise RuntimeError(
+                f"Constrained calibration solver {SOLVER} failed: status='{problem.status}'."
+            )
+        result = {
+            "solver": SOLVER,
+            "status": problem.status,
+            "objective": float(problem.value),
+            "iterations": getattr(problem.solver_stats, "num_iters", None),
+        }
+        return np.asarray(weights.value, dtype=np.float64).reshape(-1), result
 
     def evaluate_calibrated_loss(self, model: Any, X_synth: pd.DataFrame, 
                                   y_synth: pd.Series) -> float:
@@ -433,7 +366,7 @@ class SyntheticBPRCalibrator:
 
     The optimizer uses the following conventions:
     - Weights live on the probability simplex Δ^Ns (sum=1, w>=0)
-    - Optimization uses projected gradient descent with simplex projection
+    - Optimization uses CVXPY with CLARABEL
     - Preference weights d_{(a,b)} = r_a - r_b (magnitude-aware)
     - Beta annealing from small to target value for stable convergence
     """
@@ -488,58 +421,7 @@ class SyntheticBPRCalibrator:
 
     def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
         """Compute per-sample losses for a model."""
-        n_samples = len(X)
-        y_arr = y.values if hasattr(y, 'values') else np.array(y)
-
-        if self.loss_type == 'log_loss':
-            if not hasattr(model, "predict_proba"):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            try:
-                proba = model.predict_proba(X)
-            except (ValueError, RuntimeError):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            if np.any(np.isnan(proba)):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            classes = model.classes_
-            eps = 1e-7
-            proba = np.clip(proba, eps, 1 - eps)
-
-            #sample_losses = np.full(n_samples, -np.log(eps), dtype=np.float64)
-
-            n_classes = len(classes)
-            sample_losses = np.full(n_samples, -np.log(1.0 / n_classes), dtype=np.float64)
-
-            for i in range(n_samples):
-                true_label = y_arr[i]
-                class_idx = np.where(classes == true_label)[0]
-                if len(class_idx) == 0:
-                    continue
-                sample_losses[i] = -np.log(proba[i, class_idx[0]])
-            
-            sample_losses = np.clip(sample_losses, 0.0, MAX_LOG_LOSS)
-
-            return sample_losses
-
-        elif self.loss_type == 'accuracy':
-            preds = model.predict(X)
-            return (preds != y_arr).astype(np.float64)
-
-        elif self.loss_type == 'mse':
-            preds = model.predict(X)
-            return ((preds - y_arr) ** 2).astype(np.float64)
-
-        elif self.loss_type == 'mae':
-            preds = model.predict(X)
-            return np.abs(preds - y_arr).astype(np.float64)
-
-        else:
-            raise ValueError(f"Unknown loss_type: {self.loss_type}")
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
 
     def _compute_real_loss(self, model: Any, X_real: pd.DataFrame, y_real: pd.Series) -> float:
         sample_losses = self._compute_sample_losses(model, X_real, y_real)
@@ -613,17 +495,25 @@ class SyntheticBPRCalibrator:
         return D
 
     def _solve_bpr_optimization(self, L: np.ndarray, r: np.ndarray) -> Tuple[np.ndarray, List[float]]:
-        """Solve BPR optimization via CVXPY interior-point method."""
+        """Solve BPR optimization via CVXPY/CLARABEL."""
         n_samples, M = L.shape
         if n_samples <= 0:
             raise ValueError("Synthetic dataset must contain at least one sample.")
+        if M <= 1:
+            w_uniform = np.full(n_samples, 1.0 / n_samples, dtype=np.float64)
+            return w_uniform, [0.0]
 
         pref_pairs, d = self._build_pref_set(r, self.eps)
         D = self._build_diff_matrix(L, pref_pairs)
+        if D.shape[0] == 0 or d.size == 0:
+            if self.verbose:
+                print("  WARNING: No valid preference pairs; using uniform weights.")
+            w_uniform = np.full(n_samples, 1.0 / n_samples, dtype=np.float64)
+            return w_uniform, [0.0]
 
         u        = 1.0 / n_samples
         log_u    = np.log(u)
-        omega    = np.ones_like(d)
+        omega    = d
         p        = 1.0 / (1.0 + np.exp(d / (np.median(d) * self.tau + 1e-8)))
 
         # Centric matrix
@@ -636,7 +526,7 @@ class SyntheticBPRCalibrator:
         margins0    = D @ w0
         fixed_scale = np.median(np.abs(margins0)) * self.beta + 1e-8
 
-        w = cp.Variable(n_samples, nonneg=True)   # w ∈ [0, 1]
+        w = cp.Variable(n_samples)
 
         # ---- BPR loss ----
         logits = (1.0 / fixed_scale) * (D @ w)
@@ -665,21 +555,14 @@ class SyntheticBPRCalibrator:
 
 
         total_loss  = bpr_loss + l2_loss + kl_loss + align_loss
-        constraints = [w >= 0, w <= 1.0]
+        constraints = [w >= 0, cp.sum(w) == 1.0]
 
         prob = cp.Problem(cp.Minimize(total_loss), constraints)
-        prob.solve(
-            solver=cp.SCS,
-            eps=1e-6,
-            max_iters=50000,
-            acceleration_lookback=10,
-            verbose=False,
-        )
+        prob.solve(solver=SOLVER)
 
-        if prob.status not in ('optimal', 'optimal_inaccurate'):
+        if prob.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) or w.value is None:
             raise RuntimeError(
-                f"CVXPY solver failed: status='{prob.status}'. "
-                "Try solver=cp.SCS or increase max_iter."
+                f"BPR calibration solver {SOLVER} failed: status='{prob.status}'."
             )
 
         w_opt = w.value
@@ -700,6 +583,20 @@ class SyntheticBPRCalibrator:
             raise ValueError("Synthetic dataset must contain at least one sample.")
         if n_models <= 0:
             raise ValueError("At least one calibration model is required.")
+        if n_models == 1:
+            if self.verbose:
+                print("  WARNING: BPR requires at least 2 models for pairwise preferences; using uniform weights.")
+            only_model = calibration_models[0]
+            self.weights = np.full(n_samples, 1.0 / n_samples, dtype=np.float64)
+            self.loss_matrix = self._compute_sample_losses(only_model, X_synth, y_synth)[:, None]
+            self.real_losses = np.array(
+                [self._compute_real_loss(only_model, X_real_val, y_real_val)],
+                dtype=np.float64,
+            )
+            self.optimization_result = {"final_w": self.weights.copy(), "loss_history": [0.0]}
+            self.fitted = True
+            self.final_loss = 0.0
+            return
 
         if self.verbose:
             print(f"\n{'='*70}")
@@ -830,54 +727,7 @@ class SyntheticDensityCalibration:
         )
 
     def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
-        n_samples = len(X)
-        y_arr = y.values if hasattr(y, "values") else np.array(y)
-
-        if self.loss_type == "log_loss":
-            if not hasattr(model, "predict_proba"):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            try:
-                proba = model.predict_proba(X)
-            except (ValueError, RuntimeError):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            if np.any(np.isnan(proba)):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            classes = model.classes_
-            eps = 1e-15
-            proba = np.clip(proba, eps, 1 - eps)
-
-            sample_losses = np.full(n_samples, -np.log(eps), dtype=np.float64)
-
-            for i in range(n_samples):
-                true_label = y_arr[i]
-                class_idx = np.where(classes == true_label)[0]
-                if len(class_idx) == 0:
-                    continue
-                sample_losses[i] = -np.log(proba[i, class_idx[0]])
-            
-            sample_losses = np.clip(sample_losses, 0.0, MAX_LOG_LOSS)
-
-            return sample_losses
-
-        if self.loss_type == "accuracy":
-            preds = model.predict(X)
-            return (preds != y_arr).astype(np.float64)
-
-        if self.loss_type == "mse":
-            preds = model.predict(X)
-            return ((preds - y_arr) ** 2).astype(np.float64)
-
-        if self.loss_type == "mae":
-            preds = model.predict(X)
-            return np.abs(preds - y_arr).astype(np.float64)
-
-        raise ValueError(f"Unknown loss_type: {self.loss_type}")
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
 
     def fit(self, X_real: pd.DataFrame, X_synth: pd.DataFrame) -> np.ndarray:
         n_real = len(X_real)
@@ -952,8 +802,7 @@ class SyntheticDensityCalibration:
         return self.weights.copy()
 
 
-VARIANTS = ("sum", "joint")
-SOLVER = "CLARABEL"
+VARIANTS = ("sum", "joint", "loss")
 _ALIGN_SCALES = ("none", "free_gamma")
 _JOINT_KERNELS = ("product", "concat")
 
@@ -972,6 +821,10 @@ class KMMAlignmentConfig:
     joint_kernel: str = "product"
     bandwidth_x: Union[str, float] = "reference_kmm"
     bandwidth_y: Union[str, float] = "median_heuristic"
+    alpha_l: float = 0.0
+    kernel_l: KernelSpec = "rbf"
+    bandwidth_l: Union[str, float] = "median_heuristic"
+    loss_transform: str = "none"
     y_scale: float = 1.0
     align_scale: str = "none"
     normalize_terms: bool = False
@@ -979,9 +832,17 @@ class KMMAlignmentConfig:
     seed: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("alpha_x", "alpha_y", "alpha_z", "rho", "lam_uniform"):
+        for name in ("alpha_x", "alpha_y", "alpha_z", "alpha_l", "rho", "lam_uniform"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative.")
+        if self.loss_transform not in ("none", "log1p", "rank"):
+            raise ValueError("loss_transform must be one of ('none', 'log1p', 'rank').")
+        if isinstance(self.bandwidth_l, str) and self.bandwidth_l not in ("median_heuristic", "reference_kmm"):
+            raise ValueError("bandwidth_l must be a supported bandwidth rule or a positive number.")
+        if not isinstance(self.bandwidth_l, str) and (
+            not math.isfinite(float(self.bandwidth_l)) or float(self.bandwidth_l) <= 0
+        ):
+            raise ValueError("bandwidth_l must be a supported bandwidth rule or a positive number.")
         if self.y_scale <= 0:
             raise ValueError("y_scale must be positive.")
         if self.align_scale not in _ALIGN_SCALES:
@@ -1000,6 +861,54 @@ class KMMAlignmentConfig:
         return cls(**values)
 
 
+@dataclass(frozen=True)
+class EntropyBalancingConfig:
+    """Hyperparameters for KL-projection entropy balancing."""
+
+    blocks: Tuple[str, ...] = ("loss",)
+    block_weights: Tuple[float, ...] = ()
+    eta_rule: str = "ess"
+    eta_fixed: float = 1e-3
+    ess_min_frac: float = 0.1
+    c_se: float = 1.0
+    trim_kappa: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        blocks = tuple(self.blocks)
+        block_weights = tuple(self.block_weights)
+        allowed = {"loss", "cov", "rank"}
+        if tuple(blocks) not in (("loss",), ("cov",), ("rank",), ("cov", "loss")):
+            raise ValueError("blocks must be ('loss',), ('cov',), ('rank',), or ('cov', 'loss').")
+        if not set(blocks) <= allowed:
+            raise ValueError(f"Unknown entropy-balancing blocks: {sorted(set(blocks) - allowed)}.")
+        if block_weights and len(block_weights) != len(blocks):
+            raise ValueError("block_weights must be empty or have one value per block.")
+        if any(not math.isfinite(float(value)) or value < 0 for value in block_weights):
+            raise ValueError("block_weights must be finite and non-negative.")
+        if self.eta_rule not in ("ess", "se", "fixed"):
+            raise ValueError("eta_rule must be one of ('ess', 'se', 'fixed').")
+        if not math.isfinite(float(self.eta_fixed)) or self.eta_fixed < 0:
+            raise ValueError("eta_fixed must be finite and non-negative.")
+        if not math.isfinite(float(self.ess_min_frac)) or not 0 < self.ess_min_frac <= 1:
+            raise ValueError("ess_min_frac must be in (0, 1].")
+        if not math.isfinite(float(self.c_se)) or self.c_se < 0:
+            raise ValueError("c_se must be finite and non-negative.")
+        if self.trim_kappa is not None and (
+            not math.isfinite(float(self.trim_kappa)) or self.trim_kappa <= 0
+        ):
+            raise ValueError("trim_kappa must be positive when provided.")
+        object.__setattr__(self, "blocks", blocks)
+        object.__setattr__(self, "block_weights", block_weights)
+
+    @classmethod
+    def from_mapping(cls, values: Optional[Mapping[str, Any]]) -> "EntropyBalancingConfig":
+        values = dict(values or {})
+        unknown = set(values) - {field.name for field in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown entropy-balancing hyperparameters: {sorted(unknown)}.")
+        return cls(**values)
+
+
 def centering_matrix(n_models: int) -> np.ndarray:
     """Return the BPR-style centering matrix ``I - 11'/M``."""
     return np.eye(n_models) - np.ones((n_models, n_models)) / n_models
@@ -1012,9 +921,14 @@ class PreparedData:
     ys: np.ndarray
     yr: np.ndarray
     n_classes: Optional[int]
+    L_synth: Optional[np.ndarray] = None
+    L_real: Optional[np.ndarray] = None
 
 
-def prepare_data(X_synth, y_synth, X_real, y_real, task_type: str) -> PreparedData:
+def prepare_data(
+    X_synth, y_synth, X_real, y_real, task_type: str,
+    L_synth: Optional[np.ndarray] = None, L_real: Optional[np.ndarray] = None,
+) -> PreparedData:
     """Scale features and regression targets on the combined train-side data."""
     xs = np.asarray(X_synth, dtype=float)
     xr = np.asarray(X_real, dtype=float)
@@ -1037,14 +951,14 @@ def prepare_data(X_synth, y_synth, X_real, y_real, task_type: str) -> PreparedDa
         y_mean, y_scale = both.mean(), both.std() or 1.0
         return PreparedData(
             xs, xr, ((ys - y_mean) / y_scale)[:, None],
-            ((yr - y_mean) / y_scale)[:, None], None,
+            ((yr - y_mean) / y_scale)[:, None], None, L_synth, L_real,
         )
     classes = np.unique(np.concatenate([yr, ys]))
     return PreparedData(
         xs, xr,
         np.searchsorted(classes, ys)[:, None],
         np.searchsorted(classes, yr)[:, None],
-        len(classes),
+        len(classes), L_synth, L_real,
     )
 
 
@@ -1072,7 +986,8 @@ def _product_mean_cross(kx, ky, xs, ys, xr, yr, block_size: int = 512) -> np.nda
 
 
 def build_kernel_terms(
-    config: KMMAlignmentConfig, variant: str, data: PreparedData, task_type: str
+    config: KMMAlignmentConfig, variant: str, data: PreparedData, task_type: str,
+    L_synth: Optional[np.ndarray] = None, L_real: Optional[np.ndarray] = None,
 ) -> KernelTerms:
     """Build dense synthetic Gram matrices and blocked synthetic/real means."""
     if variant not in VARIANTS:
@@ -1100,6 +1015,45 @@ def build_kernel_terms(
         if config.alpha_y > 0:
             ky = y_kernel()
             blocks["y"] = (ky(data.ys, data.ys), ky.mean_cross(data.ys, data.yr))
+    elif variant == "loss":
+        L_synth = data.L_synth if L_synth is None else L_synth
+        L_real = data.L_real if L_real is None else L_real
+        if L_synth is None or L_real is None:
+            raise ValueError("variant='loss' requires both L_synth and L_real loss matrices.")
+        L_synth, L_real = np.asarray(L_synth, dtype=float), np.asarray(L_real, dtype=float)
+        if (
+            L_synth.ndim != 2 or L_real.ndim != 2
+            or L_synth.shape[0] != len(data.xs) or L_real.shape[0] != len(data.xr)
+            or L_synth.shape[1] != L_real.shape[1]
+        ):
+            raise ValueError("L_synth and L_real must have shapes (n_synth, M) and (n_real, M).")
+        combined = np.vstack([L_real, L_synth])
+        if not np.all(np.isfinite(combined)):
+            raise ValueError("Loss matrices must contain only finite values.")
+        if config.loss_transform == "log1p":
+            if np.any(combined < 0):
+                raise ValueError("loss_transform='log1p' requires non-negative losses.")
+            combined = np.log1p(combined)
+        elif config.loss_transform == "rank":
+            from scipy.stats import rankdata
+
+            combined = rankdata(combined, axis=0, method="average")
+        mean, scale = combined.mean(axis=0), combined.std(axis=0)
+        scale[scale == 0] = 1.0
+        combined = (combined - mean) / scale
+        L_real_scaled, L_synth_scaled = combined[:len(L_real)], combined[len(L_real):]
+        bandwidth = resolve_bandwidth(config.bandwidth_l, combined, subsample, seed)
+        kl = make_kernel(config.kernel_l, bandwidth)
+        info.update({
+            "kernel_l": str(config.kernel_l),
+            "bandwidth_l": bandwidth,
+            "loss_transform": config.loss_transform,
+        })
+        if config.alpha_l > 0:
+            blocks["loss"] = (
+                kl(L_synth_scaled, L_synth_scaled),
+                kl.mean_cross(L_synth_scaled, L_real_scaled),
+            )
     elif config.joint_kernel == "product":
         kx, ky = x_kernel(data.xs), y_kernel()
         blocks["z"] = (
@@ -1141,6 +1095,164 @@ def _alignment_weight_summaries(weights: np.ndarray) -> Dict[str, float]:
     }
 
 
+def entropy_balance(
+    Z: np.ndarray,
+    q: Optional[np.ndarray] = None,
+    eta: Union[float, np.ndarray] = 1e-3,
+    lam0: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Solve the KL-projection simplex problem with CVXPY and CLARABEL."""
+    Z = np.asarray(Z, dtype=np.float64)
+    if Z.ndim != 2 or Z.shape[0] == 0 or not np.all(np.isfinite(Z)):
+        raise ValueError("Z must be a non-empty finite two-dimensional matrix.")
+    n, k = Z.shape
+    if q is None:
+        q = np.full(n, 1.0 / n, dtype=np.float64)
+    else:
+        q = np.asarray(q, dtype=np.float64)
+        if q.shape != (n,) or not np.all(np.isfinite(q)) or np.any(q < 0):
+            raise ValueError("q must be a finite non-negative vector with length Z.shape[0].")
+        if not np.any(q > 0):
+            raise ValueError("q must contain at least one positive weight.")
+    q = np.clip(q, 1e-12, None)
+    q /= q.sum()
+
+    eta_values = np.asarray(eta, dtype=np.float64)
+    if eta_values.ndim == 0:
+        eta_values = np.full(k, float(eta_values), dtype=np.float64)
+    if eta_values.shape != (k,):
+        raise ValueError("eta must be a scalar or a vector with length Z.shape[1].")
+    if not np.all(np.isfinite(eta_values)) or np.any(eta_values < 0):
+        raise ValueError("eta must be finite and non-negative.")
+
+    if k == 0:
+        return q.copy(), np.empty(0, dtype=np.float64), {
+            "feasible": True,
+            "solver_status": "not_required",
+            "n_iter": 0,
+            "objective": None,
+            "gradient": None,
+        }
+
+    log_q = np.log(q)
+    log_q_centered = log_q - np.max(log_q)
+
+    def fun_and_grad(lam: np.ndarray) -> Tuple[float, np.ndarray]:
+        scores = log_q - Z @ lam
+        lse = logsumexp(scores)
+        weights = np.exp(scores - lse)
+        value = float(lse + 0.5 * np.sum(eta_values * lam ** 2))
+        gradient = -Z.T @ weights + eta_values * lam
+        return value, gradient
+
+    def objective(lam: np.ndarray) -> float:
+        return fun_and_grad(np.asarray(lam, dtype=np.float64))[0]
+
+    def gradient(lam: np.ndarray) -> np.ndarray:
+        return fun_and_grad(np.asarray(lam, dtype=np.float64))[1]
+
+    if lam0 is not None:
+        initial = np.asarray(lam0, dtype=np.float64)
+        if initial.shape != (k,) or not np.all(np.isfinite(initial)):
+            raise ValueError("lam0 must be a finite vector with length Z.shape[1].")
+    else:
+        initial = np.zeros(k, dtype=np.float64)
+
+    dual_scales = np.maximum(np.max(np.abs(Z), axis=0), 1.0)
+    scaled_Z = Z / dual_scales
+    scaled_eta = eta_values / np.square(dual_scales)
+    scaled_initial = initial * dual_scales
+
+    def solve_dual(with_box: bool, use_warm_start: bool):
+        attempts = (
+            (1.0, {}),
+            (0.1, {}),
+            (10.0, {}),
+            (0.1, {"equilibrate_enable": False}),
+        )
+        dual_problem = None
+        lam_var = None
+        for objective_scale, solver_options in attempts:
+            lam_var = cp.Variable(k)
+            dual_objective = objective_scale * (
+                cp.log_sum_exp(log_q_centered - scaled_Z @ lam_var)
+                + 0.5 * cp.sum(cp.multiply(scaled_eta, cp.square(lam_var)))
+            )
+            constraints = [
+                cp.abs(lam_var) <= 50.0 * dual_scales
+            ] if with_box else []
+            dual_problem = cp.Problem(cp.Minimize(dual_objective), constraints)
+            if use_warm_start:
+                lam_var.value = scaled_initial
+            try:
+                dual_problem.solve(
+                    solver=SOLVER,
+                    warm_start=use_warm_start,
+                    max_iter=10000,
+                    **solver_options,
+                )
+            except cp.error.SolverError:
+                continue
+            if (
+                dual_problem.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)
+                and lam_var.value is not None
+            ):
+                break
+        return dual_problem, lam_var
+
+    problem, lam_var = solve_dual(
+        with_box=bool(np.all(eta_values == 0)),
+        use_warm_start=np.any(scaled_initial != 0.0),
+    )
+    if (
+        problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)
+        or lam_var.value is None
+    ):
+        problem, lam_var = solve_dual(
+            with_box=bool(np.all(eta_values == 0)),
+            use_warm_start=False,
+        )
+    bounded_fallback = False
+    if (
+        problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)
+        or lam_var.value is None
+    ):
+        problem, lam_var = solve_dual(with_box=True, use_warm_start=False)
+        bounded_fallback = True
+    if (
+        problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE)
+        or lam_var.value is None
+    ):
+        raise RuntimeError(
+            f"Entropy-balancing solver {SOLVER} failed: status='{problem.status}'."
+        )
+    lam = np.asarray(lam_var.value, dtype=np.float64).reshape(-1) / dual_scales
+    scores = log_q - Z @ lam
+    weights = np.exp(scores - logsumexp(scores))
+    weights = np.clip(weights, 1e-300, None)
+    weights /= weights.sum()
+    feasible = not (
+        np.all(eta_values == 0)
+        and (
+            bounded_fallback
+            or np.max(np.abs(lam)) >= 50.0 - 1e-5
+            or np.max(np.abs(Z.T @ weights)) > 1e-4
+        )
+    )
+    info: Dict[str, Any] = {
+        "feasible": feasible,
+        "solver": SOLVER,
+        "solver_status": str(problem.status),
+        "n_iter": int(getattr(problem.solver_stats, "num_iters", 0) or 0),
+        "fun": objective,
+        "jac": gradient,
+        "objective": objective(lam),
+        "gradient": gradient,
+        "success": problem.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE),
+    }
+    return weights, lam, info
+
+
 def solve_kmm_alignment(
     terms: KernelTerms,
     L: np.ndarray,
@@ -1154,7 +1266,7 @@ def solve_kmm_alignment(
     n, n_models = L.shape
     if n == 0 or n_models == 0 or len(r) != n_models:
         raise ValueError("L must be non-empty with shape (n, M), and r must have length M.")
-    alphas = {"x": config.alpha_x, "y": config.alpha_y, "z": config.alpha_z}
+    alphas = {"x": config.alpha_x, "y": config.alpha_y, "z": config.alpha_z, "loss": config.alpha_l}
     blocks = {name: block for name, block in terms.blocks.items() if alphas[name] > 0}
     u = np.full(n, 1.0 / n)
     Lt = L.T
@@ -1239,7 +1351,7 @@ def solve_kmm_alignment(
 
 
 class KMMAlignmentCalibrator:
-    """Simplex-constrained calibration with sum or joint KMM alignment."""
+    """Simplex-constrained calibration with sum, joint, or loss-space KMM."""
 
     def __init__(
         self,
@@ -1259,9 +1371,6 @@ class KMMAlignmentCalibrator:
         self.task_type = task_type
         self.loss_type = loss_type
         self.verbose = verbose
-        self._loss_helper = SyntheticDataCalibrator(
-            verbose=False, task_type=task_type, loss_type=loss_type
-        )
         self.weights: Optional[np.ndarray] = None
         self.loss_matrix: Optional[np.ndarray] = None
         self.real_losses: Optional[np.ndarray] = None
@@ -1279,14 +1388,20 @@ class KMMAlignmentCalibrator:
         if not calibration_models:
             raise ValueError("At least one calibration model is required.")
         L = np.column_stack([
-            self._loss_helper._compute_sample_losses(model, X_synth, y_synth)
+            self._compute_sample_losses(model, X_synth, y_synth)
             for model in calibration_models
         ])
         r = np.asarray([
-            self._loss_helper._compute_real_loss(model, X_real_val, y_real_val)
+            np.mean(self._compute_sample_losses(model, X_real_val, y_real_val))
             for model in calibration_models
         ], dtype=float)
-        self.fit_arrays(L, r, X_synth, y_synth, X_real_val, y_real_val)
+        L_real = None
+        if self.variant == "loss":
+            L_real = np.column_stack([
+                self._compute_sample_losses(model, X_real_val, y_real_val)
+                for model in calibration_models
+            ])
+        self.fit_arrays(L, r, X_synth, y_synth, X_real_val, y_real_val, L_real=L_real)
 
     def fit_arrays(
         self,
@@ -1297,14 +1412,26 @@ class KMMAlignmentCalibrator:
         X_real_val,
         y_real_val,
         terms: Optional[KernelTerms] = None,
+        L_real: Optional[np.ndarray] = None,
     ) -> None:
         """Fit from ``L``/``r`` or reuse precomputed kernel terms."""
         L, r = np.asarray(L, dtype=float), np.asarray(r, dtype=float)
         if L.ndim != 2 or L.shape[0] != len(X_synth) or L.shape[1] != len(r):
             raise ValueError("L must have shape (len(X_synth), len(r)).")
+        if self.variant == "loss" and L_real is None:
+            raise ValueError("variant='loss' requires L_real with shape (n_real, M).")
+        if L_real is not None:
+            L_real = np.asarray(L_real, dtype=float)
+            if L_real.ndim != 2 or L_real.shape != (len(X_real_val), len(r)):
+                raise ValueError("L_real must have shape (len(X_real_val), len(r)).")
         if terms is None:
-            data = prepare_data(X_synth, y_synth, X_real_val, y_real_val, self.task_type)
-            terms = build_kernel_terms(self.config, self.variant, data, self.task_type)
+            data = prepare_data(
+                X_synth, y_synth, X_real_val, y_real_val, self.task_type,
+                L_synth=L, L_real=L_real,
+            )
+            terms = build_kernel_terms(
+                self.config, self.variant, data, self.task_type, L_synth=L, L_real=L_real,
+            )
         weights, diagnostics = solve_kmm_alignment(terms, L, r, self.config)
         self.weights = weights
         self.loss_matrix = L
@@ -1320,7 +1447,273 @@ class KMMAlignmentCalibrator:
     def evaluate_calibrated_loss(self, model: Any, X_synth: pd.DataFrame, y_synth: pd.Series) -> float:
         if not self.fitted or self.weights is None:
             raise ValueError("Calibrator not fitted. Call fit() first.")
-        losses = self._loss_helper._compute_sample_losses(model, X_synth, y_synth)
+        losses = self._compute_sample_losses(model, X_synth, y_synth)
+        return float(losses @ self.weights)
+
+    def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
+
+    def compute_weights_for_samples(self, y_synth: Optional[pd.Series] = None) -> np.ndarray:
+        if not self.fitted or self.weights is None:
+            raise ValueError("Calibrator not fitted. Call fit() first.")
+        return self.weights.copy()
+
+
+class EntropyBalancingCalibrator:
+    """Calibrate simplex weights by regularized maximum-entropy balancing."""
+
+    def __init__(
+        self,
+        config: Union[EntropyBalancingConfig, Mapping[str, Any], None] = None,
+        task_type: str = "regression",
+        loss_type: str = "mse",
+        verbose: bool = False,
+        **overrides: Any,
+    ) -> None:
+        if not isinstance(config, EntropyBalancingConfig):
+            config = EntropyBalancingConfig.from_mapping(config)
+        self.config = replace(config, **overrides) if overrides else config
+        self.task_type = task_type
+        self.loss_type = loss_type
+        self.verbose = verbose
+        self.weights: Optional[np.ndarray] = None
+        self.loss_matrix: Optional[np.ndarray] = None
+        self.real_losses: Optional[np.ndarray] = None
+        self.diagnostics_: Dict[str, Any] = {}
+        self.fitted = False
+
+    def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
+
+    def fit(
+        self,
+        calibration_models: List[Any],
+        X_synth: pd.DataFrame,
+        y_synth: pd.Series,
+        X_real_val: pd.DataFrame,
+        y_real_val: pd.Series,
+        base_weights: Optional[np.ndarray] = None,
+    ) -> None:
+        if not calibration_models:
+            raise ValueError("At least one calibration model is required.")
+        synthetic_losses = [
+            self._compute_sample_losses(model, X_synth, y_synth)
+            for model in calibration_models
+        ]
+        real_losses = [
+            self._compute_sample_losses(model, X_real_val, y_real_val)
+            for model in calibration_models
+        ]
+        L = np.column_stack(synthetic_losses)
+        r = np.asarray([values.mean() for values in real_losses], dtype=np.float64)
+        se = np.asarray([
+            values.std(ddof=1) / np.sqrt(len(values)) if len(values) > 1 else 0.0
+            for values in real_losses
+        ], dtype=np.float64)
+        self.fit_arrays(
+            L, r, X_synth, y_synth, X_real_val, y_real_val,
+            se=se, base_weights=base_weights,
+        )
+
+    def fit_arrays(
+        self,
+        L: np.ndarray,
+        r: np.ndarray,
+        X_synth=None,
+        y_synth=None,
+        X_real_val=None,
+        y_real_val=None,
+        se: Optional[np.ndarray] = None,
+        base_weights: Optional[np.ndarray] = None,
+    ) -> None:
+        """Fit entropy-balancing weights from loss arrays and optional data moments."""
+        L, r = np.asarray(L, dtype=np.float64), np.asarray(r, dtype=np.float64)
+        if r.ndim != 1 or L.ndim != 2 or L.shape[1] != len(r):
+            raise ValueError("L must be a two-dimensional (n, M) matrix with len(r) == M.")
+        if L.shape[0] == 0 or L.shape[1] == 0 or not np.all(np.isfinite(L)):
+            raise ValueError("L must be a non-empty finite loss matrix.")
+        if not np.all(np.isfinite(r)):
+            raise ValueError("r must contain only finite values.")
+        if any(block in ("loss", "rank") for block in self.config.blocks) and np.any(r <= 0):
+            raise ValueError("r must be strictly positive for loss and rank constraints.")
+        n_synth, n_models = L.shape
+
+        q = np.full(n_synth, 1.0 / n_synth, dtype=np.float64)
+        if base_weights is not None:
+            q = np.asarray(base_weights, dtype=np.float64)
+            if q.shape != (n_synth,) or not np.all(np.isfinite(q)) or np.any(q < 0):
+                raise ValueError("base_weights must be a finite non-negative vector of length n_synth.")
+            if not np.any(q > 0):
+                raise ValueError("base_weights must contain at least one positive weight.")
+            q = np.clip(q, 1e-300, None)
+            q /= q.sum()
+
+        blocks: List[np.ndarray] = []
+        block_slices: Dict[str, slice] = {}
+        column = 0
+        weights_by_block = self.config.block_weights or (1.0,) * len(self.config.blocks)
+        for block, block_weight in zip(self.config.blocks, weights_by_block):
+            if block == "loss":
+                value = L / r - 1.0
+            elif block == "rank":
+                if n_models < 3:
+                    raise ValueError("rank constraints require at least three calibration models.")
+                o = 1.0 / r
+                basis = np.column_stack([o, np.ones(n_models)])
+                Qfull, _ = np.linalg.qr(basis, mode="complete")
+                Q = Qfull[:, 2:]
+                value = (L / r) @ Q
+            else:
+                if any(item is None for item in (X_synth, y_synth, X_real_val, y_real_val)):
+                    raise ValueError("The cov block requires X_synth, y_synth, X_real_val, and y_real_val.")
+                data = prepare_data(X_synth, y_synth, X_real_val, y_real_val, self.task_type)
+                if data.n_classes is None:
+                    ys, yr = data.ys, data.yr
+                else:
+                    ys = np.eye(data.n_classes)[data.ys[:, 0]]
+                    yr = np.eye(data.n_classes)[data.yr[:, 0]]
+                D_synth = np.hstack([data.xs, ys])
+                D_real = np.hstack([data.xr, yr])
+
+                def feature_map(values: np.ndarray) -> np.ndarray:
+                    products = [
+                        (values[:, a] * values[:, b])[:, None]
+                        for a in range(values.shape[1])
+                        for b in range(a, values.shape[1])
+                    ]
+                    return np.hstack([values] + products)
+
+                phi_real = feature_map(D_real)
+                phi_synth = feature_map(D_synth)
+                value = (phi_synth - phi_real.mean(axis=0)) / (phi_real.std(axis=0) + 1e-9)
+            value = np.asarray(value, dtype=np.float64) * np.sqrt(float(block_weight))
+            blocks.append(value)
+            block_slices[block] = slice(column, column + value.shape[1])
+            column += value.shape[1]
+        Z = np.hstack(blocks)
+
+        se_values = None
+        if self.config.eta_rule == "se":
+            if se is None:
+                raise ValueError("eta_rule='se' requires per-model se values.")
+            se_values = np.asarray(se, dtype=np.float64)
+            if se_values.shape != (n_models,) or not np.all(np.isfinite(se_values)):
+                raise ValueError("se must be a finite vector with length len(r).")
+            if np.any(se_values < 0):
+                raise ValueError("se must be non-negative.")
+
+        eta_grid = (
+            10.0 ** np.arange(-6.0, 2.01, 0.5)
+            if self.config.eta_rule != "fixed"
+            else np.asarray([self.config.eta_fixed], dtype=np.float64)
+        )
+
+        solution = None
+        previous = None
+        for eta_value in eta_grid:
+            current_eta = eta_value
+            if self.config.eta_rule == "se":
+                current_eta = np.full(Z.shape[1], eta_value, dtype=np.float64)
+                loss_slice = block_slices.get("loss")
+                if loss_slice is not None:
+                    current_eta[loss_slice] = self.config.c_se * (se_values / r) ** 2
+            try:
+                weights, lam, solver_info = entropy_balance(Z, q, current_eta, previous)
+            except RuntimeError:
+                if self.config.eta_rule == "fixed":
+                    raise
+                logger.warning(
+                    "Entropy-balancing solver failed for eta=%s; trying a larger eta.",
+                    eta_value,
+                )
+                continue
+            if not solver_info["feasible"]:
+                if self.config.eta_rule != "fixed":
+                    logger.warning(
+                        "Entropy-balancing solve was infeasible for eta=%s; trying a larger eta.",
+                        eta_value,
+                    )
+                    continue
+            previous = lam
+            solution = (weights, lam, current_eta, solver_info)
+            if self.config.eta_rule == "fixed":
+                break
+            if 1.0 / np.sum(weights ** 2) >= self.config.ess_min_frac * n_synth:
+                break
+        if solution is None:
+            raise RuntimeError("Entropy balancing failed for every eta candidate.")
+        weights, lam, eta_used, solver_info = solution
+        if not solver_info["feasible"]:
+            raise RuntimeError(
+                "Entropy balancing is infeasible at eta=0; try a positive eta value."
+            )
+
+        trimming_iterations = 0
+        trimmed_limit = False
+        if self.config.trim_kappa is not None:
+            cap = self.config.trim_kappa / n_synth
+            while weights.max() > cap and trimming_iterations < 10:
+                trimmed_q = np.clip(weights, None, cap)
+                trimmed_q /= trimmed_q.sum()
+                try:
+                    candidate_weights, candidate_lam, candidate_info = entropy_balance(
+                        Z, trimmed_q, eta_used, lam
+                    )
+                except RuntimeError:
+                    logger.warning(
+                        "Entropy-balancing trimming solve failed; stopping at the last valid weights."
+                    )
+                    break
+                weights, lam, solver_info = candidate_weights, candidate_lam, candidate_info
+                q = trimmed_q
+                trimming_iterations += 1
+                if not solver_info["feasible"]:
+                    raise RuntimeError(
+                        "Entropy balancing is infeasible at eta=0; try a positive eta value."
+                    )
+            trimmed_limit = weights.max() > cap
+
+        weighted_losses = L.T @ weights
+        diagnostics = _alignment_weight_summaries(weights)
+        diagnostics.update({
+            "kl": float(np.sum(weights * np.log(weights / q))),
+            "resid_max": float(np.max(np.abs(Z.T @ weights))),
+            "eta": (
+                float(eta_used) if np.asarray(eta_used).ndim == 0
+                else np.asarray(eta_used).tolist()
+            ),
+            "lam": lam.tolist(),
+            "solver_status": solver_info["solver_status"],
+            "n_iter": solver_info["n_iter"],
+            "feasible": solver_info["feasible"],
+            "blocks": list(self.config.blocks),
+            "n_synth": n_synth,
+            "n_models": n_models,
+            "generator_saw_calibration_holdout": True,
+            "trimmed": trimmed_limit,
+        })
+        if "rank" in self.config.blocks:
+            design = np.column_stack([np.ones(n_models), r])
+            coefficients = np.linalg.lstsq(design, weighted_losses, rcond=None)[0]
+            gamma_hat = float(coefficients[1])
+            diagnostics["gamma_hat"] = gamma_hat
+            diagnostics["gamma_ok"] = gamma_hat > 0
+
+        self.weights = weights
+        self.loss_matrix = L
+        self.real_losses = r
+        self.diagnostics_ = diagnostics
+        self.fitted = True
+        if self.verbose:
+            print(
+                f"  Entropy balancing: ESS={diagnostics['ess']:.1f}, "
+                f"status={diagnostics['solver_status']}"
+            )
+
+    def evaluate_calibrated_loss(self, model: Any, X_synth: pd.DataFrame, y_synth: pd.Series) -> float:
+        if not self.fitted or self.weights is None:
+            raise ValueError("Calibrator not fitted. Call fit() first.")
+        losses = self._compute_sample_losses(model, X_synth, y_synth)
         return float(losses @ self.weights)
 
     def compute_weights_for_samples(self, y_synth: Optional[pd.Series] = None) -> np.ndarray:
@@ -1353,54 +1746,7 @@ class PPICalibration:
         return np.asarray(y).reshape(-1)
 
     def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
-        n_samples = len(X)
-        y_arr = y.values if hasattr(y, "values") else np.array(y)
-
-        if self.loss_type == "log_loss":
-            if not hasattr(model, "predict_proba"):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            try:
-                proba = model.predict_proba(X)
-            except (ValueError, RuntimeError):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            if np.any(np.isnan(proba)):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            classes = model.classes_
-            eps = 1e-15
-            proba = np.clip(proba, eps, 1 - eps)
-
-            sample_losses = np.full(n_samples, -np.log(eps), dtype=np.float64)
-
-            for i in range(n_samples):
-                true_label = y_arr[i]
-                class_idx = np.where(classes == true_label)[0]
-                if len(class_idx) == 0:
-                    continue
-                sample_losses[i] = -np.log(proba[i, class_idx[0]])
-            
-            sample_losses = np.clip(sample_losses, 0.0, MAX_LOG_LOSS)
-
-            return sample_losses
-
-        if self.loss_type == "accuracy":
-            preds = model.predict(X)
-            return (preds != y_arr).astype(np.float64)
-
-        if self.loss_type == "mse":
-            preds = model.predict(X)
-            return ((preds - y_arr) ** 2).astype(np.float64)
-
-        if self.loss_type == "mae":
-            preds = model.predict(X)
-            return np.abs(preds - y_arr).astype(np.float64)
-
-        raise ValueError(f"Unknown loss_type: {self.loss_type}")
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
 
     def _predict_annotator_confidence(
         self, annotator_model: Any, X: pd.DataFrame, y: Optional[pd.Series] = None
@@ -1629,49 +1975,10 @@ class SyntheticKMMCalibration:
         return median_dist / np.log(max(n, 2))
 
     def _compute_sample_losses(self, model: Any, X: pd.DataFrame, y: pd.Series) -> np.ndarray:
-        n_samples = len(X)
-        y_arr = self._to_numpy_1d(y)
-
-        if self.loss_type == "log_loss":
-            if not hasattr(model, "predict_proba"):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-            try:
-                proba = model.predict_proba(X)
-            except (ValueError, RuntimeError):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-            if np.any(np.isnan(proba)):
-                preds = model.predict(X)
-                return (preds != y_arr).astype(np.float64)
-
-            classes = model.classes_
-            eps = 1e-15
-            proba = np.clip(proba, eps, 1 - eps)
-            sample_losses = np.full(n_samples, -np.log(eps), dtype=np.float64)
-            for i in range(n_samples):
-                class_idx = np.where(classes == y_arr[i])[0]
-                if len(class_idx) == 0:
-                    continue
-                sample_losses[i] = -np.log(proba[i, class_idx[0]])
-            return np.clip(sample_losses, 0.0, MAX_LOG_LOSS)
-
-        if self.loss_type == "accuracy":
-            preds = model.predict(X)
-            return (preds != y_arr).astype(np.float64)
-
-        if self.loss_type == "mse":
-            preds = model.predict(X)
-            return ((preds - y_arr) ** 2).astype(np.float64)
-
-        if self.loss_type == "mae":
-            preds = model.predict(X)
-            return np.abs(preds - y_arr).astype(np.float64)
-
-        raise ValueError(f"Unknown loss_type: {self.loss_type}")
+        return sample_losses(model, X, y, self.task_type, self.loss_type)
 
     def _solve_kmm_qp(self, Z_synth: np.ndarray, Z_real: np.ndarray) -> np.ndarray:
-        """Solve the KMM QP using cvxopt, matching the original implementation.
+        """Solve the KMM QP using CVXPY/CLARABEL.
         
         Solves:
             min_w  0.5 * w^T K w - kappa^T w
@@ -1699,48 +2006,20 @@ class SyntheticKMMCalibration:
         else:
             raise ValueError(f"Unknown kernel '{self.kern}'. Expected 'lin' or 'rbf'.")
 
-        # Convert to cvxopt matrix format (original uses cvxopt, not cvxpy)
-        K = matrix(K, tc='d')
-        kappa = matrix(kappa, tc='d')
-
-        # Build constraint matrices for cvxopt QP solver
-        # Constraints:
-        #   1. sum(w) <= n_synth * (1 + eps)  =>  ones^T w <= n_synth(1+eps)
-        #   2. sum(w) >= n_synth * (1 - eps)  =>  -ones^T w <= -n_synth(1-eps)
-        #   3. w <= B  =>  w_i <= B
-        #   4. w >= 0  =>  -w_i <= 0
-        # In cvxopt, we write: G w <= h
-        
-        G = matrix(
-            np.vstack([
-                np.ones((1, n_synth)),      # sum(w) <= n_synth(1+eps)
-                -np.ones((1, n_synth)),     # -sum(w) <= -n_synth(1-eps)
-                np.eye(n_synth),            # w <= B
-                -np.eye(n_synth)            # -w <= 0 (i.e., w >= 0)
-            ]),
-            tc='d'
-        )
-        h = matrix(
-            np.hstack([
-                n_synth * (1 + eps),        # sum(w) <= n_synth(1+eps)
-                n_synth * (eps - 1),        # sum(w) >= n_synth(1-eps)
-                self.B * np.ones(n_synth),  # w_i <= B
-                np.zeros(n_synth)           # w_i >= 0
-            ]),
-            tc='d'
-        )
-
-        # Solve the QP: min_w 0.5 w^T K w - kappa^T w
-        try:
-            sol = solvers.qp(K, -kappa, G, h, verbose=False)
-            coef = np.array(sol['x']).flatten()
-            # Clip to ensure feasibility
-            coef = np.clip(coef, 0, self.B)
-            return coef
-        except Exception as exc:
-            if self.verbose:
-                print(f"  KMM QP solver failed with {exc!r}; falling back to uniform weights.")
-            return np.ones(n_synth)
+        K = 0.5 * (K + K.T)
+        weights = cp.Variable(n_synth)
+        objective = 0.5 * cp.quad_form(weights, cp.psd_wrap(K)) - kappa @ weights
+        constraints = [
+            weights >= 0.0,
+            weights <= self.B,
+            cp.sum(weights) <= n_synth * (1.0 + eps),
+            cp.sum(weights) >= n_synth * (1.0 - eps),
+        ]
+        problem = cp.Problem(cp.Minimize(objective), constraints)
+        problem.solve(solver=SOLVER)
+        if problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE) or weights.value is None:
+            raise RuntimeError(f"KMM solver {SOLVER} failed: status='{problem.status}'.")
+        return np.clip(np.asarray(weights.value, dtype=np.float64).reshape(-1), 0.0, self.B)
 
     def fit(self, X_real: pd.DataFrame, X_synth: pd.DataFrame) -> np.ndarray:
         n_real = len(X_real)
