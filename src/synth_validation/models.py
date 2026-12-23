@@ -25,7 +25,6 @@ from sklearn.metrics import (
     accuracy_score, log_loss, mean_squared_error,
     mean_absolute_error, r2_score
 )
-from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.linear_model import (
     ElasticNet,
     Lasso,
@@ -97,7 +96,6 @@ class ModelSelectionFramework:
         if loss_type is None:
             loss_type = 'accuracy' if task_type == 'classification' else 'mse'
         self.loss_type = loss_type
-
         self.trained_models = []
         self.results = defaultdict(list)
 
@@ -227,9 +225,25 @@ class ModelSelectionFramework:
             choices.remove(value) if value in choices else None
             mutated[key] = int(rng.choice(choices))
         elif key == "learning_rate":
-            choices = [0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3]
-            choices.remove(value) if value in choices else None
-            mutated[key] = float(rng.choice(choices))
+            # XGBoost uses numeric learning_rate; sklearn MLP uses categorical
+            # learning_rate ("constant"/"adaptive"/"invscaling") plus numeric
+            # learning_rate_init. Keep both APIs valid.
+            if isinstance(value, str):
+                choices = ["constant", "adaptive", "invscaling"]
+                if value in choices:
+                    choices.remove(value)
+                mutated[key] = str(rng.choice(choices))
+                if "learning_rate_init" in mutated:
+                    lr_choices = [0.0005, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1]
+                    current = mutated.get("learning_rate_init")
+                    if current in lr_choices:
+                        lr_choices.remove(current)
+                    mutated["learning_rate_init"] = float(rng.choice(lr_choices))
+            else:
+                choices = [0.005, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3]
+                if value in choices:
+                    choices.remove(value)
+                mutated[key] = float(rng.choice(choices))
         elif key in {"subsample", "colsample_bytree"}:
             choices = [0.6, 0.7, 0.8, 0.9, 1.0]
             choices.remove(value) if value in choices else None
@@ -241,6 +255,17 @@ class ModelSelectionFramework:
             layers[layer_idx] = max(8, int(round(layers[layer_idx] * scale / 8) * 8))
             mutated[key] = tuple(layers)
         return mutated
+
+    @staticmethod
+    def _sanitize_model_params(model_class: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize known cross-library parameter mismatches before fit."""
+        sanitized = params.copy()
+        if model_class in (MLPClassifier, MLPRegressor):
+            lr = sanitized.get("learning_rate")
+            if isinstance(lr, (int, float, np.floating)):
+                sanitized["learning_rate_init"] = float(lr)
+                sanitized["learning_rate"] = "adaptive"
+        return sanitized
 
     def get_architecture_universes(
         self, family_pool_size: int = 25, seed: int = RANDOM_SEED
@@ -554,26 +579,24 @@ class ModelSelectionFramework:
                      y_train: pd.Series, random_seed: Optional[int] = None) -> Any:
         """Train a single model with given configuration."""
         if self.task_type == 'classification' and len(y_train.unique()) < 2:
-            model = DummyClassifier(strategy='most_frequent')
-            model.fit(X_train, y_train)
-            return model
+            raise ValueError(
+                f"Training failed for {config.name}: classification target has "
+                "fewer than 2 classes in this fold."
+            )
 
         params = config.params.copy()
         if random_seed is not None and 'random_state' in params:
             params['random_state'] = random_seed
+        params = self._sanitize_model_params(config.model_class, params)
 
         try:
             model = config.model_class(**params)
             model.fit(X_train, y_train)
             return model
         except ValueError as e:
-            print(f"Training failed for {config.name}: {str(e)}. Using Dummy model.")
-            if self.task_type == 'classification':
-                model = DummyClassifier(strategy='most_frequent')
-            else:
-                model = DummyRegressor(strategy='mean')
-            model.fit(X_train, y_train)
-            return model
+            raise RuntimeError(
+                f"Training failed for {config.name}: {str(e)}"
+            ) from e
 
     def evaluate_model(self, model: Any, X: pd.DataFrame, y: pd.Series) -> Dict[str, float]:
         """
