@@ -13,6 +13,8 @@ from .metrics import EvaluationMetrics
 from .confidence import ConfidenceIntervalEstimator
 from .runner import ExperimentRunner
 from .calibrator import (
+    EntropyBalancingCalibrator,
+    EntropyBalancingConfig,
     KMMAlignmentCalibrator,
     KMMAlignmentConfig,
     SyntheticBPRCalibrator,
@@ -24,9 +26,16 @@ from .calibrator import (
     solve_kmm_alignment,
 )
 from .shap_analizer import SHAPWeightsAnalyzer
-from .family_composition import run_family_composition_experiment, run_mcal_sweep_experiment
+from .family_composition import (
+    plot_pairwise_family_heatmaps,
+    run_family_composition_experiment,
+    run_pairwise_family_interaction_experiment,
+    run_mcal_sweep_experiment,
+    run_loss_kmm_mcal_sweep_experiment,
+    summarize_pairwise_family_interactions,
+)
 from .pooling import PoolConfig, assert_disjoint_pools, assert_disjoint_universes, build_pools
-from .experiment_artifacts import write_experiment_artifacts
+from .experiment_artifacts import build_result_id, load_completed_result_ids, write_experiment_artifacts
 
 # Try importing optional modules
 try:
@@ -42,19 +51,27 @@ __all__ = [
     'ModelSelectionFramework',
     'ModelConfig',
     'SyntheticDataCalibrator',
+    'EntropyBalancingCalibrator',
+    'EntropyBalancingConfig',
     'KMMAlignmentCalibrator',
     'KMMAlignmentConfig',
-    'DualSHAPAnalyzer',
+    'SHAPWeightsAnalyzer',
     'EvaluationMetrics',
     'ConfidenceIntervalEstimator',
     'TheoreticalFramework',
     'run_family_composition_experiment',
     'run_mcal_sweep_experiment',
+    'run_loss_kmm_mcal_sweep_experiment',
+    'run_pairwise_family_interaction_experiment',
+    'summarize_pairwise_family_interactions',
+    'plot_pairwise_family_heatmaps',
     'PoolConfig',
     'build_pools',
     'assert_disjoint_pools',
     'assert_disjoint_universes',
     'write_experiment_artifacts',
+    'load_completed_result_ids',
+    'build_result_id',
     
     # Utilities
     'RANDOM_SEED',
