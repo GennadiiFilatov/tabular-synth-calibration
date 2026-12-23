@@ -29,6 +29,61 @@ import matplotlib.pyplot as plt
 from scipy import stats
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+MAX_LOG_LOSS = 5.0
+
+
+def sample_losses(
+    model: Any,
+    X: Any,
+    y: Any,
+    task_type: str,
+    loss_type: str,
+) -> np.ndarray:
+    """Compute per-sample losses with consistent behavior across calibrators."""
+    del task_type  # kept for a stable public signature across task-specific callers
+
+    y_arr = y.values if hasattr(y, "values") else np.asarray(y)
+
+    if loss_type == "log_loss":
+        if not hasattr(model, "predict_proba"):
+            preds = model.predict(X)
+            return (preds != y_arr).astype(np.float64)
+
+        try:
+            proba = model.predict_proba(X)
+        except (ValueError, RuntimeError):
+            preds = model.predict(X)
+            return (preds != y_arr).astype(np.float64)
+
+        if np.any(np.isnan(proba)):
+            preds = model.predict(X)
+            return (preds != y_arr).astype(np.float64)
+
+        classes = np.asarray(model.classes_)
+        class_index = {label: idx for idx, label in enumerate(classes)}
+        indices = np.array([class_index.get(label, -1) for label in y_arr], dtype=int)
+
+        eps = 1e-15
+        clipped = np.clip(proba, eps, 1.0 - eps)
+        losses = np.full(len(y_arr), -np.log(eps), dtype=np.float64)
+        valid = indices >= 0
+        losses[valid] = -np.log(clipped[np.arange(len(y_arr))[valid], indices[valid]])
+        return np.clip(losses, 0.0, MAX_LOG_LOSS)
+
+    if loss_type == "accuracy":
+        preds = model.predict(X)
+        return (preds != y_arr).astype(np.float64)
+
+    if loss_type == "mse":
+        preds = model.predict(X)
+        return ((preds - y_arr) ** 2).astype(np.float64)
+
+    if loss_type == "mae":
+        preds = model.predict(X)
+        return np.abs(preds - y_arr).astype(np.float64)
+
+    raise ValueError(f"Unknown loss_type: {loss_type}")
+
 
 class EvaluationMetrics:
     """
@@ -305,6 +360,17 @@ class EvaluationMetrics:
             'excess_harm': float(max(0.0, diff)),
             'gain': float(max(0.0, -diff)),
         }
+
+    @staticmethod
+    def calibrated_risk_mae(real_losses_eval: np.ndarray, calibrated_losses_eval: np.ndarray) -> float:
+        """MAE between calibrated risk estimates and real losses across models."""
+        real_losses_eval = np.asarray(real_losses_eval, dtype=float)
+        calibrated_losses_eval = np.asarray(calibrated_losses_eval, dtype=float)
+        if real_losses_eval.shape != calibrated_losses_eval.shape:
+            raise ValueError("real_losses_eval and calibrated_losses_eval must have the same shape.")
+        if len(real_losses_eval) == 0:
+            return np.nan
+        return float(np.mean(np.abs(real_losses_eval - calibrated_losses_eval)))
 
     # ------------------------------------------------------------------
     # WP3 deployment-time diagnostics (computed without access to Heval)
