@@ -8,21 +8,26 @@ import json
 import hashlib
 import pickle
 import zlib
+import logging
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from pathlib import Path
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from sklearn.model_selection import train_test_split, KFold, StratifiedKFold
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE, trustworthiness
+from sklearn.neighbors import NearestNeighbors
+from matplotlib.colors import TwoSlopeNorm
 
 from .utils import CV_RANDOM_STATE, RANDOM_SEED
 from .data_loader import DataLoader
 from .generation import SyntheticDataGenerator
 from .models import ModelSelectionFramework
 from .pooling import PoolConfig, assert_disjoint_pools, build_pools
-from .calibrator import KMMAlignmentCalibrator
+from .calibrator import EntropyBalancingCalibrator, KMMAlignmentCalibrator
 from .confidence import ConfidenceIntervalEstimator
 from .metrics import EvaluationMetrics
 from .utility_decomposition import (
@@ -39,8 +44,11 @@ from .calibrator import (
     SyntheticKMMCalibration,
 )
 from .shap_analizer import SHAPWeightsAnalyzer
+from .kernel_registry import make_kernel, resolve_bandwidth
 from sklearn.base import clone
 from xgboost import XGBClassifier, XGBRegressor
+
+logger = logging.getLogger(__name__)
 
 
 class ExperimentRunner:
@@ -85,6 +93,7 @@ class ExperimentRunner:
                  kmm_max_synth_ref: int = 2000,
                  pool_config: Optional[PoolConfig] = None,
                  kmm_alignment_config: Optional[Dict[str, Any]] = None,
+                 entropy_balancing_config: Optional[Dict[str, Any]] = None,
                  ) -> None:
         """
         Initialize experiment runner.
@@ -145,6 +154,7 @@ class ExperimentRunner:
         self.density_random_state = density_random_state
         self.pool_config = pool_config or PoolConfig()
         self.kmm_alignment_config = dict(kmm_alignment_config or {})
+        self.entropy_balancing_config = dict(entropy_balancing_config or {})
         self._architecture_universes = None
 
         self._last_kmm_calibrator = None
@@ -162,7 +172,10 @@ class ExperimentRunner:
         
         # Initialize components
         self.data_loader = DataLoader()
-        self.model_selector = ModelSelectionFramework(task_type=task_type, loss_type=loss_type)
+        self.model_selector = ModelSelectionFramework(
+            task_type=task_type,
+            loss_type=loss_type,
+        )
         self.calibrator = SyntheticDataCalibrator(
             lambda_reg=lambda_reg,
             verbose=verbose,
@@ -443,7 +456,7 @@ class ExperimentRunner:
             }
             print(f"   trained by family={trained_counts}; skipped by family={skipped_counts}")
 
-    def _init_calibration_registry(self, calibration_methods: List[str]) -> Dict[str, Any]:
+    def _init_calibration_registry(self, calibration_methods: Sequence[str]) -> Dict[str, Any]:
         """
         Create (once) and return a registry of calibrator instances, one per
         requested calibration method, all sharing the same task_type/loss_type
@@ -452,13 +465,18 @@ class ExperimentRunner:
         The registry is cached on `self._calibrator_registry` so that the same
         Calibrator instances are reused and refit across folds.
         """
+        if isinstance(calibration_methods, str):
+            calibration_methods = [calibration_methods]
+        else:
+            calibration_methods = list(calibration_methods)
+
         if not hasattr(self, "_calibrator_registry") or self._calibrator_registry is None:
             self._calibrator_registry = {}
         registry = self._calibrator_registry
 
         supported = {
-            "alignment", "constrained", "bpr", "density", "kmm",
-            "kmm_alignment_sum", "kmm_alignment_joint",
+            "alignment", "bpr", "density", "kmm", "entropy_balancing",
+            "kmm_alignment_sum", "kmm_alignment_joint", "kmm_alignment_loss",
         }
         unknown = set(calibration_methods) - supported
         if unknown:
@@ -471,8 +489,7 @@ class ExperimentRunner:
             if method in registry:
                 continue
 
-            if method in {"alignment", "constrained"}:
-                # Preserve both public names as aliases for the same baseline.
+            if method == "alignment":
                 registry[method] = self.calibrator
 
             elif method == "bpr":
@@ -506,7 +523,7 @@ class ExperimentRunner:
                     loss_type=self.loss_type,
                 )
 
-            elif method in {"kmm_alignment_sum", "kmm_alignment_joint"}:
+            elif method in {"kmm_alignment_sum", "kmm_alignment_joint", "kmm_alignment_loss"}:
                 registry[method] = KMMAlignmentCalibrator(
                     variant=method[len("kmm_alignment_"):],
                     config=getattr(self, "kmm_alignment_config", None),
@@ -523,6 +540,13 @@ class ExperimentRunner:
                     sigma=self.kmm_sigma,
                     max_real_ref=self.kmm_max_real_ref,
                     max_synth_ref=self.kmm_max_synth_ref,
+                    verbose=self.verbose,
+                    task_type=self.task_type,
+                    loss_type=self.loss_type,
+                )
+            elif method == "entropy_balancing":
+                registry[method] = EntropyBalancingCalibrator(
+                    config=self.entropy_balancing_config,
                     verbose=self.verbose,
                     task_type=self.task_type,
                     loss_type=self.loss_type,
@@ -546,7 +570,10 @@ class ExperimentRunner:
         same X_synth/y_synth, same X_real_val/y_real_val) so that all methods
         use the same model and data inputs within a fold.
         """
-        if method in ("alignment", "constrained", "bpr", "kmm_alignment_sum", "kmm_alignment_joint"):
+        if method in (
+            "alignment", "bpr", "entropy_balancing",
+            "kmm_alignment_sum", "kmm_alignment_joint", "kmm_alignment_loss",
+        ):
             calibrator.fit(
                 calibration_models=calibration_models,
                 X_synth=X_synth,
@@ -580,6 +607,479 @@ class ExperimentRunner:
         fig.savefig(filepath, dpi=dpi, format="pdf", bbox_inches='tight', facecolor='white')
         if self.verbose:
             print(f"Saved: {filepath}")
+
+    @staticmethod
+    def _as_numpy_2d(X: Any) -> np.ndarray:
+        values = X.values if hasattr(X, "values") else np.asarray(X)
+        arr = np.asarray(values, dtype=float)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D feature matrix, got shape {arr.shape}.")
+        return arr
+
+    @staticmethod
+    def _as_numpy_1d(y: Optional[Any]) -> Optional[np.ndarray]:
+        if y is None:
+            return None
+        values = y.values if hasattr(y, "values") else np.asarray(y)
+        return np.asarray(values).reshape(-1)
+
+    @staticmethod
+    def _sample_indices(n_samples: int, threshold: int, rng: np.random.Generator) -> np.ndarray:
+        if threshold <= 0 or n_samples <= threshold:
+            return np.arange(n_samples, dtype=int)
+        return np.sort(rng.choice(n_samples, size=threshold, replace=False))
+
+    @staticmethod
+    def _weighted_mmd_rbf(
+        X_a: np.ndarray,
+        X_b: np.ndarray,
+        *,
+        weights_a: Optional[np.ndarray] = None,
+        weights_b: Optional[np.ndarray] = None,
+        seed: int = RANDOM_SEED,
+    ) -> float:
+        if len(X_a) == 0 or len(X_b) == 0:
+            raise ValueError("MMD requires non-empty arrays.")
+        bw = resolve_bandwidth("reference_kmm", np.vstack([X_a, X_b]), seed=seed)
+        kernel = make_kernel("rbf", bandwidth=bw)
+        w_a = np.asarray(weights_a if weights_a is not None else np.full(len(X_a), 1.0 / len(X_a)), dtype=float)
+        w_b = np.asarray(weights_b if weights_b is not None else np.full(len(X_b), 1.0 / len(X_b)), dtype=float)
+        w_a = w_a / np.sum(w_a)
+        w_b = w_b / np.sum(w_b)
+        k_aa = kernel(X_a, X_a)
+        k_bb = kernel(X_b, X_b)
+        k_ab = kernel(X_a, X_b)
+        return float(w_a @ k_aa @ w_a + w_b @ k_bb @ w_b - 2.0 * (w_a @ k_ab @ w_b))
+
+    @staticmethod
+    def _nearest_distance_and_correlation(X_query: np.ndarray, X_ref: np.ndarray, weights: np.ndarray) -> Dict[str, Any]:
+        nbrs = NearestNeighbors(n_neighbors=1, metric="euclidean")
+        nbrs.fit(X_ref)
+        distances = nbrs.kneighbors(X_query, return_distance=True)[0].reshape(-1)
+        if np.std(distances) > 0.0 and np.std(weights) > 0.0:
+            corr = float(np.corrcoef(weights, distances)[0, 1])
+        else:
+            corr = float("nan")
+        return {
+            "mean_distance": float(np.mean(distances)),
+            "median_distance": float(np.median(distances)),
+            "weight_distance_corr": corr,
+        }
+
+    def _project_for_weight_plot(
+        self,
+        X_all: np.ndarray,
+        projection_method: str,
+        seed: int,
+        *,
+        trustworthiness_sample_size: int = 2000,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        method = self._resolve_projection_methods(projection_method)[0]
+        notes: Dict[str, Any] = {"projection_method": method}
+        if method == "pca":
+            n_components = min(X_all.shape)
+            projector = PCA(n_components=n_components)
+            projected_all = projector.fit_transform(X_all)
+            projected = projected_all[:, :2]
+            explained_variance_ratio = projector.explained_variance_ratio_
+            notes["explained_variance_ratio"] = explained_variance_ratio.tolist()
+            notes["cumulative_explained_variance_ratio"] = np.cumsum(
+                explained_variance_ratio
+            ).tolist()
+            notes["explained_variance_ratio_2d"] = float(explained_variance_ratio[:2].sum())
+            return projected, notes
+        if method == "tsne":
+            pca_components = min(X_all.shape)
+            pca_reference = PCA(n_components=pca_components)
+            pca_reference.fit(X_all)
+            pca_evr = pca_reference.explained_variance_ratio_
+            notes["pca_reference_explained_variance_ratio"] = pca_evr.tolist()
+            notes["pca_reference_cumulative_explained_variance_ratio"] = np.cumsum(
+                pca_evr
+            ).tolist()
+            notes["pca_reference_explained_variance_ratio_2d"] = float(pca_evr[:2].sum())
+            perplexity = float(min(30, max(1, len(X_all) - 1)))
+            projector = TSNE(
+                n_components=2,
+                random_state=seed,
+                init="pca",
+                learning_rate="auto",
+                perplexity=perplexity,
+            )
+            projected = projector.fit_transform(X_all)
+            notes["projection_warning"] = (
+                "t-SNE distances between far clusters are not quantitatively comparable."
+            )
+            rng = np.random.default_rng(seed)
+            sample_size = min(trustworthiness_sample_size, len(X_all))
+            idx = self._sample_indices(len(X_all), sample_size, rng)
+            if sample_size >= 4:
+                max_neighbors = max(1, sample_size // 2 - 1)
+                notes["trustworthiness"] = float(
+                    trustworthiness(X_all[idx], projected[idx], n_neighbors=min(10, max_neighbors))
+                )
+            return projected, notes
+        if method == "umap":
+            try:
+                import umap
+            except ImportError as exc:
+                raise ValueError(
+                    "UMAP requested but umap-learn is not installed in requirements.txt."
+                ) from exc
+            projector = umap.UMAP(n_components=2, random_state=seed)
+            projected = projector.fit_transform(X_all)
+            notes["projection_warning"] = (
+                "UMAP distances between far clusters are not quantitatively comparable."
+            )
+            rng = np.random.default_rng(seed)
+            sample_size = min(trustworthiness_sample_size, len(X_all))
+            idx = self._sample_indices(len(X_all), sample_size, rng)
+            if sample_size >= 4:
+                max_neighbors = max(1, sample_size // 2 - 1)
+                notes["trustworthiness"] = float(
+                    trustworthiness(X_all[idx], projected[idx], n_neighbors=min(10, max_neighbors))
+                )
+            return projected, notes
+        raise ValueError(
+            "projection_method must be one of: 'pca', 'tsne', 't-sne', "
+            "'umap' (the alias 'psa' is accepted for 'pca')."
+        )
+
+    @staticmethod
+    def _resolve_projection_methods(
+        projection_method: Union[str, Sequence[str]],
+    ) -> List[str]:
+        requested = (
+            [projection_method]
+            if isinstance(projection_method, str)
+            else list(projection_method)
+        )
+        if not requested:
+            raise ValueError("projection_method must contain at least one method.")
+
+        aliases = {
+            "pca": "pca",
+            "psa": "pca",
+            "tsne": "tsne",
+            "t-sne": "tsne",
+            "t_sne": "tsne",
+            "umap": "umap",
+        }
+        supported = {"pca", "tsne", "umap"}
+        resolved = []
+        for item in requested:
+            normalized = str(item).strip().lower()
+            method = aliases.get(normalized)
+            if method not in supported:
+                raise ValueError(
+                    f"Unknown projection method {item!r}. "
+                    "Available methods: 'pca', 'tsne', 't-sne', 'umap'."
+                )
+            if method not in resolved:
+                resolved.append(method)
+        return resolved
+
+    def plot_calibration_weight_projection(
+        self,
+        *,
+        X_train_calib: Any,
+        X_test_calib: Any,
+        X_synth: Any,
+        weights: np.ndarray,
+        calibration_method: str,
+        fold_number: int,
+        projection_method: str = "pca",
+        seed: int = RANDOM_SEED,
+        sample_threshold: int = 5000,
+        colour_by_class: bool = False,
+        colour_by_y: bool = False,
+        weight_scale: str = "log",
+        y_train_calib: Optional[Any] = None,
+        y_test_calib: Optional[Any] = None,
+        y_synth: Optional[Any] = None,
+        X_test_proc: Optional[Any] = None,
+        y_test_proc: Optional[Any] = None,
+        include_outer_test: bool = False,
+        L_synth: Optional[np.ndarray] = None,
+        L_real: Optional[np.ndarray] = None,
+        include_density_panel: bool = False,
+    ) -> Tuple[plt.Figure, Dict[str, Any]]:
+        """Project processed fold arrays and visualize calibrator weights.
+
+        Examples:
+            runner.run_kfold_calibration_experiment(
+                plot_weight_projection=True,
+                projection_method=["pca", "t-sne"],
+                projection_folds=[1],
+            )
+        """
+        projection_method = self._resolve_projection_methods(projection_method)[0]
+        if weight_scale not in {"log", "linear"}:
+            raise ValueError("weight_scale must be either 'log' or 'linear'.")
+        X_train_arr = self._as_numpy_2d(X_train_calib)
+        X_test_arr = self._as_numpy_2d(X_test_calib)
+        X_synth_arr = self._as_numpy_2d(X_synth)
+        weights_arr = np.asarray(weights, dtype=float).reshape(-1)
+        if len(weights_arr) != len(X_synth_arr):
+            raise ValueError(
+                f"weights length ({len(weights_arr)}) must match X_synth rows ({len(X_synth_arr)})."
+            )
+        if np.any(weights_arr < 0):
+            raise ValueError("weights must be non-negative.")
+        if float(np.sum(weights_arr)) <= 0:
+            raise ValueError("weights must have positive sum.")
+
+        ratio = weights_arr * len(weights_arr)
+        ratio_log = np.log10(np.clip(ratio, 1e-12, None))
+        weight_colour_values = ratio_log if weight_scale == "log" else ratio
+        ess = float(1.0 / np.sum(weights_arr ** 2))
+        top_k = max(1, int(np.ceil(0.01 * len(weights_arr))))
+        top_mass = float(np.sort(weights_arr)[-top_k:].sum())
+
+        X_outer_arr = self._as_numpy_2d(X_test_proc) if include_outer_test and X_test_proc is not None else None
+        blocks = [X_train_arr, X_test_arr, X_synth_arr] + ([X_outer_arr] if X_outer_arr is not None else [])
+        block_sizes = [len(block) for block in blocks]
+        X_all = np.vstack(blocks)
+        projected, projection_notes = self._project_for_weight_plot(X_all, projection_method, seed)
+        offsets = np.cumsum([0] + block_sizes)
+        proj_train = projected[offsets[0]:offsets[1]]
+        proj_test = projected[offsets[1]:offsets[2]]
+        proj_synth = projected[offsets[2]:offsets[3]]
+        proj_outer = projected[offsets[3]:offsets[4]] if X_outer_arr is not None else None
+
+        rng = np.random.default_rng(seed)
+        train_idx = self._sample_indices(len(proj_train), sample_threshold, rng)
+        test_idx = self._sample_indices(len(proj_test), sample_threshold, rng)
+        synth_idx = self._sample_indices(len(proj_synth), sample_threshold, rng)
+        outer_idx = self._sample_indices(len(proj_outer), sample_threshold, rng) if proj_outer is not None else None
+
+        n_panels = 5 if include_density_panel else 4
+        fig, axes = plt.subplots(1, n_panels, figsize=(5 * n_panels, 5), constrained_layout=True)
+        axes = np.asarray(axes).reshape(-1)
+
+        ax0 = axes[0]
+        ax1 = axes[1]
+        ax2 = axes[2]
+        ax3 = axes[3]
+        mappable = None
+        y_train = self._as_numpy_1d(y_train_calib)
+        y_test = self._as_numpy_1d(y_test_calib)
+        y_syn = self._as_numpy_1d(y_synth)
+
+        if colour_by_class and self.task_type == "classification" and y_train is not None and y_test is not None:
+            for cls in np.unique(y_train):
+                cls_mask = y_train[train_idx] == cls
+                ax0.scatter(proj_train[train_idx][cls_mask, 0], proj_train[train_idx][cls_mask, 1], s=10, label=f"class={cls}")
+            for cls in np.unique(y_test):
+                cls_mask = y_test[test_idx] == cls
+                ax1.scatter(proj_test[test_idx][cls_mask, 0], proj_test[test_idx][cls_mask, 1], s=10, label=f"class={cls}")
+        elif colour_by_y and self.task_type == "regression" and y_train is not None and y_test is not None:
+            ax0.scatter(proj_train[train_idx, 0], proj_train[train_idx, 1], c=y_train[train_idx], cmap="viridis", s=10)
+            ax1.scatter(proj_test[test_idx, 0], proj_test[test_idx, 1], c=y_test[test_idx], cmap="viridis", s=10)
+        else:
+            ax0.scatter(proj_train[train_idx, 0], proj_train[train_idx, 1], c="tab:blue", s=10)
+            ax1.scatter(proj_test[test_idx, 0], proj_test[test_idx, 1], c="tab:orange", s=10)
+
+        sort_idx = synth_idx[np.argsort(ratio[synth_idx])]
+        if weight_scale == "log":
+            vmax = max(float(np.max(np.abs(weight_colour_values[sort_idx]))), 1e-6)
+            norm = TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
+            colourbar_label = "log10(w_i * n_synth), center=0 (ratio=1)"
+        else:
+            vmax = max(float(np.max(weight_colour_values[sort_idx])), 1.0 + 1e-6)
+            norm = TwoSlopeNorm(vmin=0.0, vcenter=1.0, vmax=vmax)
+            colourbar_label = "w_i * n_synth, center=1"
+        mappable = ax2.scatter(
+            proj_synth[sort_idx, 0],
+            proj_synth[sort_idx, 1],
+            c=weight_colour_values[sort_idx],
+            cmap="coolwarm",
+            norm=norm,
+            s=10,
+        )
+
+        ax3.scatter(proj_train[train_idx, 0], proj_train[train_idx, 1], edgecolors="gray", facecolors="none", s=14, linewidths=0.8)
+        ax3.scatter(proj_test[test_idx, 0], proj_test[test_idx, 1], c="lightgray", s=8, alpha=0.6)
+        ax3.scatter(
+            proj_synth[sort_idx, 0],
+            proj_synth[sort_idx, 1],
+            c=weight_colour_values[sort_idx],
+            cmap="coolwarm",
+            norm=norm,
+            s=10,
+        )
+
+        if proj_outer is not None and outer_idx is not None:
+            ax3.scatter(
+                proj_outer[outer_idx, 0],
+                proj_outer[outer_idx, 1],
+                edgecolors="black",
+                facecolors="none",
+                s=14,
+                linewidths=0.6,
+                alpha=0.25,
+                label="outer test (not used in calibration)",
+            )
+
+        titles = [
+            "Panel 1: train_calib (used for model/generator training)",
+            "Panel 2: test_calib (used for calibration)",
+            f"Panel 3: synth (color={colourbar_label})",
+            "Panel 4: overlay",
+        ]
+        for axis, title in zip(axes[:4], titles):
+            axis.set_title(title, fontsize=9)
+            axis.set_xlabel("dim-1")
+            axis.set_ylabel("dim-2")
+        if mappable is not None:
+            fig.colorbar(mappable, ax=axes[:4], shrink=0.8, pad=0.01, label=colourbar_label)
+
+        if include_density_panel:
+            density_ax = axes[4]
+            density_ax.hist2d(proj_train[train_idx, 0], proj_train[train_idx, 1], bins=40, cmap="Greys", alpha=0.4)
+            density_ax.hist2d(proj_test[test_idx, 0], proj_test[test_idx, 1], bins=40, cmap="Blues", alpha=0.2)
+            density_ax.hist2d(proj_synth[synth_idx, 0], proj_synth[synth_idx, 1], bins=40, cmap="Reds", alpha=0.2)
+            density_ax.set_title("Panel 5: 2D density proxy", fontsize=9)
+            density_ax.set_xlabel("dim-1")
+            density_ax.set_ylabel("dim-2")
+
+        mins = np.min(projected, axis=0)
+        maxs = np.max(projected, axis=0)
+        pad = 0.05 * (maxs - mins + 1e-12)
+        for axis in axes[:4]:
+            axis.set_xlim(mins[0] - pad[0], maxs[0] + pad[0])
+            axis.set_ylim(mins[1] - pad[1], maxs[1] + pad[1])
+        if include_density_panel:
+            density_ax.set_xlim(axes[0].get_xlim())
+            density_ax.set_ylim(axes[0].get_ylim())
+
+        summary: Dict[str, Any] = {
+            "fold": int(fold_number),
+            "calibration_method": calibration_method,
+            "projection_method": projection_method.lower(),
+            "weight_scale": weight_scale,
+            "ess": ess,
+            "ess_over_n": float(ess / len(weights_arr)),
+            "top1pct_mass": top_mass,
+            "max_weight": float(np.max(weights_arr)),
+            "n_ratio_lt_0_1": int(np.sum(ratio < 0.1)),
+            "n_ratio_gt_10": int(np.sum(ratio > 10.0)),
+            "mmd_unweighted_synth_vs_test_calib": self._weighted_mmd_rbf(X_synth_arr, X_test_arr, seed=seed),
+            "mmd_weighted_synth_vs_test_calib": self._weighted_mmd_rbf(
+                X_synth_arr, X_test_arr, weights_a=weights_arr, seed=seed
+            ),
+            "distance_to_test_calib": self._nearest_distance_and_correlation(X_synth_arr, X_test_arr, weights_arr),
+            "distance_to_train_calib": self._nearest_distance_and_correlation(X_synth_arr, X_train_arr, weights_arr),
+            "projection_notes": projection_notes,
+        }
+        if L_synth is not None and L_real is not None:
+            summary["loss_space_available"] = True
+            summary["loss_space_shapes"] = {
+                "L_synth": tuple(np.asarray(L_synth).shape),
+                "L_real": tuple(np.asarray(L_real).shape),
+            }
+        else:
+            summary["loss_space_available"] = False
+
+        projection_note_bits = []
+        if "explained_variance_ratio_2d" in projection_notes:
+            projection_note_bits.append(
+                f"PCA cumulative EVR (2D)={projection_notes['explained_variance_ratio_2d']:.3f}"
+            )
+        elif "pca_reference_explained_variance_ratio_2d" in projection_notes:
+            projection_note_bits.append(
+                "PCA reference cumulative EVR (2D)="
+                f"{projection_notes['pca_reference_explained_variance_ratio_2d']:.3f}"
+            )
+        if "trustworthiness" in projection_notes:
+            projection_note_bits.append(f"trustworthiness={projection_notes['trustworthiness']:.3f}")
+        if "projection_warning" in projection_notes:
+            projection_note_bits.append(projection_notes["projection_warning"])
+        fig.suptitle(
+            f"Fold {fold_number} | method={calibration_method} | projection={projection_method}"
+            + (f"\n{' | '.join(projection_note_bits)}" if projection_note_bits else ""),
+            fontsize=11,
+        )
+        self._save_figure(
+            fig,
+            f"weight_projection_{calibration_method}_{projection_method.lower()}_fold{fold_number:02d}",
+        )
+        logger.info(
+            "Weight projection summary fold=%s method=%s ESS=%.2f ESS/n=%.3f max_w=%.4f",
+            fold_number,
+            calibration_method,
+            summary["ess"],
+            summary["ess_over_n"],
+            summary["max_weight"],
+        )
+        return fig, summary
+
+    @staticmethod
+    def _resolve_projection_folds(total_folds: int, requested: Optional[Sequence[int]]) -> List[int]:
+        if requested is None:
+            return [1]
+        resolved = sorted({int(item) for item in requested})
+        for fold in resolved:
+            if fold < 1 or fold > total_folds:
+                raise ValueError(f"Requested fold {fold} is out of range [1, {total_folds}].")
+        return resolved
+
+    def _run_weight_projection_from_results(
+        self,
+        *,
+        fold_results: List[Dict[str, Any]],
+        projection_method: Union[str, Sequence[str]],
+        projection_folds: Optional[Sequence[int]],
+        include_outer_test: bool,
+        seed: int,
+        sample_threshold: int,
+        colour_by_class: bool,
+        colour_by_y: bool,
+        weight_scale: str,
+    ) -> Dict[str, Dict[str, Any]]:
+        selected = self._resolve_projection_folds(len(fold_results), projection_folds)
+        projection_methods = self._resolve_projection_methods(projection_method)
+        multiple_projections = len(projection_methods) > 1
+        summaries: Dict[str, Dict[str, Any]] = {}
+        for fold_number in selected:
+            fold_result = fold_results[fold_number - 1]
+            payload = fold_result.get("weight_projection_payload")
+            if payload is None:
+                logger.warning(
+                    "TODO: fold %s has no weight_projection_payload; rerun with plot_weight_projection=True.",
+                    fold_number,
+                )
+                continue
+            for method, method_data in fold_result["calibration_methods"].items():
+                for selected_projection in projection_methods:
+                    figure, summary = self.plot_calibration_weight_projection(
+                        X_train_calib=payload["X_train_calib"],
+                        X_test_calib=payload["X_test_calib"],
+                        X_synth=payload["X_synth"],
+                        weights=method_data["weights"],
+                        calibration_method=method,
+                        fold_number=fold_number,
+                        projection_method=selected_projection,
+                        seed=seed,
+                        sample_threshold=sample_threshold,
+                        colour_by_class=colour_by_class,
+                        colour_by_y=colour_by_y,
+                        weight_scale=weight_scale,
+                        y_train_calib=payload["y_train_calib"],
+                        y_test_calib=payload["y_test_calib"],
+                        y_synth=payload["y_synth"],
+                        X_test_proc=payload.get("X_test_proc"),
+                        y_test_proc=payload.get("y_test_proc"),
+                        include_outer_test=include_outer_test,
+                        L_synth=method_data.get("loss_matrix"),
+                        L_real=method_data.get("loss_matrix_real"),
+                    )
+                    plt.close(figure)
+                    summary_key = f"fold{fold_number:02d}:{method}"
+                    if multiple_projections:
+                        summary_key += f":{selected_projection}"
+                    summaries[summary_key] = summary
+        return summaries
 
     def load_gan_model(self, model_dir: str, verbose: bool = True) -> 'ExperimentRunner':
         """Load a trained GAN model."""
@@ -1147,7 +1647,16 @@ class ExperimentRunner:
                                               analyze_shap: bool = True,
                                               shap_plot_types: List[str] = ["dot"],
                                               shap_max_display: int = 15,
-                                              calibration_methods: Optional[List[str]] = None) -> Dict:
+                                              calibration_methods: Optional[Sequence[str]] = None,
+                                              plot_weight_projection: bool = False,
+                                              projection_method: Union[str, Sequence[str]] = "pca",
+                                              projection_folds: Optional[Sequence[int]] = None,
+                                              projection_include_outer_test: bool = False,
+                                              projection_sample_threshold: int = 5000,
+                                              projection_seed: int = RANDOM_SEED,
+                                              projection_colour_by_class: bool = False,
+                                              projection_colour_by_y: bool = False,
+                                              projection_weight_scale: str = "log") -> Dict:
         """
         Main experiment pipeline with K-fold cross-validation.
 
@@ -1179,23 +1688,41 @@ class ExperimentRunner:
             shap_plot_types: SHAP plot types
             shap_max_display: Max features for SHAP plots
             calibration_methods: Which calibration methods to fit and compare
-                in this single run. Subset of {"alignment" (alias "constrained"), "bpr", "density",
-                "kmm"}. Defaults to all four. All methods reuse exactly the
+                in this single run. Subset of {"alignment", "bpr", "density",
+                "kmm", "entropy_balancing", "kmm_alignment_sum",
+                "kmm_alignment_joint", "kmm_alignment_loss"}.
+                Defaults to all four baseline methods. All methods reuse exactly the
                 same M_train models, D_synth and D_test_calib within a fold,
                 so their resulting weight vectors are directly comparable.
                 (PPI is intentionally excluded here: it estimates a scalar
                 risk via cross-fitting rather than a per-sample weight vector,
                 so it is not compatible with this "same-samples/same-models,
                 per-method weights" comparison and is exposed elsewhere.)
+            plot_weight_projection: If True, run projection plots once after all folds.
+            projection_method: Projection method or methods for visualization.
+                Supports 'pca', 'tsne'/'t-sne', and 'umap'; 'psa' is accepted
+                as an alias for 'pca'. A sequence creates one plot per method.
+            projection_folds: 1-based folds to visualize (default: first fold only).
+            projection_include_outer_test: Include outer test fold points as reference-only contour.
+            projection_sample_threshold: Max plotted points per group (full metrics still use full arrays).
+            projection_seed: Seed for local projection/subsampling RNG.
+            projection_colour_by_class: If classification, split train/test markers by class.
+            projection_colour_by_y: If regression, color train/test markers by target y.
+            projection_weight_scale: Weight color scale in the projection: "log" or "linear".
 
         Returns:
             Dictionary with comprehensive experiment results, including a
             per-method breakdown under `results['calibration_methods']` and
             backward-compatible top-level fields mirroring the FIRST method
-            in `calibration_methods` (default: "constrained").
+            in `calibration_methods` (default: "alignment").
         """
         if calibration_methods is None:
-            calibration_methods = ["constrained", "bpr", "density", "kmm"]
+            calibration_methods = ["alignment", "bpr", "density", "kmm"]
+        elif isinstance(calibration_methods, str):
+            calibration_methods = [calibration_methods]
+        else:
+            calibration_methods = list(calibration_methods)
+
         if len(calibration_methods) == 0:
             raise ValueError("calibration_methods must contain at least one method.")
         primary_method = calibration_methods[0]
@@ -1515,6 +2042,22 @@ class ExperimentRunner:
                 'per_sample_calibrated_losses': primary['per_sample_calibrated_losses'],
                 'weights': primary['weights'],
             }
+            if plot_weight_projection:
+                fold_result["weight_projection_payload"] = {
+                    "X_train_calib": X_train_calib,
+                    "X_test_calib": X_test_calib,
+                    "X_synth": X_synth,
+                    "y_train_calib": y_train_calib,
+                    "y_test_calib": y_test_calib,
+                    "y_synth": y_synth,
+                }
+                if projection_include_outer_test:
+                    fold_result["weight_projection_payload"]["X_test_proc"] = X_test_proc
+                    fold_result["weight_projection_payload"]["y_test_proc"] = y_test_proc
+                for method in calibration_methods:
+                    calibrator = calibrator_registry[method]
+                    fold_result["calibration_methods"][method]["loss_matrix"] = getattr(calibrator, "loss_matrix", None)
+                    fold_result["calibration_methods"][method]["real_losses"] = getattr(calibrator, "real_losses", None)
             self._attach_pool_metadata(
                 fold_result, pool_meta, architectures_M_test, architectures_M_train,
                 fold_real_losses, fold_synth_losses, primary['calibrated_synth_losses'],
@@ -1678,6 +2221,19 @@ class ExperimentRunner:
             'shap_analyzer': shap_analyzer_by_method.get(primary_method),
             'weight_decomposition': weight_decomposition_by_method.get(primary_method),
         }
+
+        if plot_weight_projection:
+            self.results["weight_projection_summaries"] = self._run_weight_projection_from_results(
+                fold_results=fold_results,
+                projection_method=projection_method,
+                projection_folds=projection_folds,
+                include_outer_test=projection_include_outer_test,
+                seed=projection_seed,
+                sample_threshold=projection_sample_threshold,
+                colour_by_class=projection_colour_by_class,
+                colour_by_y=projection_colour_by_y,
+                weight_scale=projection_weight_scale,
+            )
 
         if self.verbose:
             print(f"\n{'='*80}")
@@ -4348,7 +4904,8 @@ class ExperimentRunner:
                                       figsize: Tuple[int, int] = (16, 12),
                                       topk_list: Optional[List[int]] = None,
                                       topk_focus_k: int = 5,
-                                      plot_topk_metrics: bool = True):
+                                      plot_topk_metrics: bool = True,
+                                      calibration_method: Optional[str] = None):
         """
         Visualize correlation results with per-fold scatter plots.
         
@@ -4362,10 +4919,14 @@ class ExperimentRunner:
             topk_list: List of k values to evaluate (default: [1, 3, 5, 10])
             topk_focus_k: Focus k for the top-k bar chart
             plot_topk_metrics: Whether to plot top-k ranking metrics
+            calibration_method: Calibration method to visualize. Defaults to the
+                first method used by the experiment.
         """
         if not self.results:
             print("No results to visualize. Run run_kfold_calibration_experiment first.")
             return
+
+        calibration_method = self._resolve_calibration_method(calibration_method)
         
         n_iterations = self.results['n_folds'] if 'n_folds' in self.results else self.results.get('n_shuffle_iterations', 0)
         iteration_results = self.results.get('fold_results', self.results.get('iteration_results', []))
@@ -4375,9 +4936,18 @@ class ExperimentRunner:
         
         # Ax 1: Bar chart comparison with error bars
         ax = axes1[0]
-        methods = ['Uncalibrated', 'Calibrated']
+        calibrated_label = (
+            f'Calibrated ({calibration_method})'
+            if calibration_method is not None
+            else 'Calibrated'
+        )
+        methods = ['Uncalibrated', calibrated_label]
         uncalib_stats = self.results['uncalibrated_stats']
-        calib_stats = self.results['calibrated_stats']
+        calib_stats = (
+            self.results['calibration_methods_stats'][calibration_method]
+            if calibration_method is not None
+            else self.results['calibrated_stats']
+        )
         means = [uncalib_stats['mean'], calib_stats['mean']]
         stds = [uncalib_stats['std'], calib_stats['std']]
         
@@ -4401,7 +4971,11 @@ class ExperimentRunner:
         positions = [1, 2]
         data = [
             self.results['uncalibrated_spearmans'],
-            self.results['calibrated_spearmans']
+            (
+                self.results['calibration_methods_spearmans'][calibration_method]
+                if calibration_method is not None
+                else self.results['calibrated_spearmans']
+            )
         ]
         
         bp = ax.boxplot(data, positions=positions, widths=0.6, patch_artist=True)
@@ -4411,17 +4985,22 @@ class ExperimentRunner:
             box.set_alpha(0.7)
         
         ax.set_xticks(positions)
-        ax.set_xticklabels(['Uncalibrated', 'Calibrated'])
+        ax.set_xticklabels(['Uncalibrated', calibrated_label])
         ax.set_ylabel('Spearman Correlation', fontsize=12)
         ax.set_title(f'Distribution of Spearman Correlation\nacross {n_iterations} folds', 
                     fontsize=13, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
         
         plt.tight_layout()
-        self._save_figure(fig1, 'correlation_comparison')
+        method_suffix = f'_{calibration_method}' if calibration_method is not None else ''
+        self._save_figure(fig1, f'correlation_comparison{method_suffix}')
         plt.show()
 
-        topk_metrics = self.compute_topk_metrics(topk_list=topk_list, topk_focus_k=topk_focus_k)
+        topk_metrics = self.compute_topk_metrics(
+            topk_list=topk_list,
+            topk_focus_k=topk_focus_k,
+            calibration_method=calibration_method,
+        )
         if plot_topk_metrics and topk_metrics is not None:
             focus_k = topk_metrics['focus_k']
             metrics_order = ['spearman', 'ndcg', 'hit_rate']
@@ -4453,7 +5032,7 @@ class ExperimentRunner:
                         linewidth=1.5, capsize=6, label='Uncalibrated')
                 ax3.bar(x + width / 2, calib_means, width, yerr=calib_stds,
                         color='lightgreen', alpha=0.7, edgecolor='black',
-                        linewidth=1.5, capsize=6, label='Calibrated')
+                        linewidth=1.5, capsize=6, label=calibrated_label)
 
                 ax3.set_xticks(x)
                 ax3.set_xticklabels(metric_labels)
@@ -4466,7 +5045,7 @@ class ExperimentRunner:
                 ax3.grid(True, alpha=0.3, axis='y')
                 ax3.legend()
                 plt.tight_layout()
-                self._save_figure(fig3, f'topk_metrics_k{focus_k}')
+                self._save_figure(fig3, f'topk_metrics_k{focus_k}{method_suffix}')
                 plt.show()
         
         # Figure 2: Per-fold scatter plots
@@ -4486,7 +5065,11 @@ class ExperimentRunner:
             
             real_losses = iter_result['real_losses']
             synth_losses = iter_result['synth_losses']
-            calibrated_losses = iter_result['calibrated_synth_losses']
+            if calibration_method is None:
+                method_result = iter_result
+            else:
+                method_result = iter_result['calibration_methods'][calibration_method]
+            calibrated_losses = method_result['calibrated_synth_losses']
             
             # Plot uncalibrated
             ax.scatter(real_losses, synth_losses, 
@@ -4497,7 +5080,9 @@ class ExperimentRunner:
             # Plot calibrated
             ax.scatter(real_losses, calibrated_losses,
                       s=60, alpha=0.6, edgecolors='black',
-                      label=f"Calib (ρ={iter_result['calibrated_spearman']:.2f})",
+                      label=f"Calib {calibration_method} (ρ={method_result['calibrated_spearman']:.2f})"
+                      if calibration_method is not None
+                      else f"Calib (ρ={method_result['calibrated_spearman']:.2f})",
                       marker='^', c='lightgreen')
             
             # Perfect correlation line
@@ -4528,18 +5113,28 @@ class ExperimentRunner:
             hspace=0.35
         )
         
-        plt.suptitle('Real Losses vs Synthetic Losses (per fold)', 
+        scatter_title = 'Real Losses vs Synthetic Losses (per fold)'
+        if calibration_method is not None:
+            scatter_title += f' | {calibration_method}'
+        plt.suptitle(scatter_title,
                     fontsize=14, fontweight='bold', y=1.02)
-        self._save_figure(fig2, 'per_fold_scatter')
+        self._save_figure(fig2, f'per_fold_scatter{method_suffix}')
         plt.show()
 
         return topk_metrics
 
     def compute_topk_metrics(self,
                              topk_list: Optional[List[int]] = None,
-                             topk_focus_k: int = 5) -> Optional[Dict[str, Any]]:
+                             topk_focus_k: int = 5,
+                             calibration_method: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
         Compute top-k ranking metrics without plotting.
+
+        Args:
+            topk_list: List of k values to evaluate.
+            topk_focus_k: Preferred k returned for plotting.
+            calibration_method: Calibration method to evaluate. Defaults to the
+                first method used by the experiment.
 
         Returns a dictionary with per-fold metrics, aggregated summary, and focus k.
         """
@@ -4547,6 +5142,7 @@ class ExperimentRunner:
             print("No results to compute. Run run_kfold_calibration_experiment first.")
             return None
 
+        calibration_method = self._resolve_calibration_method(calibration_method)
         iteration_results = self.results.get('fold_results', self.results.get('iteration_results', []))
         if topk_list is None:
             topk_list = [1, 3, 5, 10]
@@ -4564,7 +5160,13 @@ class ExperimentRunner:
         for iter_result in iteration_results:
             real_losses = np.asarray(iter_result['real_losses'], dtype=float)
             synth_losses = np.asarray(iter_result['synth_losses'], dtype=float)
-            calibrated_losses = np.asarray(iter_result['calibrated_synth_losses'], dtype=float)
+            if calibration_method is None:
+                calibrated_losses = np.asarray(iter_result['calibrated_synth_losses'], dtype=float)
+            else:
+                calibrated_losses = np.asarray(
+                    iter_result['calibration_methods'][calibration_method]['calibrated_synth_losses'],
+                    dtype=float,
+                )
 
             n_models = len(real_losses)
             if min_models is None or n_models < min_models:
@@ -4615,10 +5217,46 @@ class ExperimentRunner:
             'k_list': topk_list,
             'per_fold': topk_summary,
             'summary': summary,
-            'focus_k': focus_k
+            'focus_k': focus_k,
+            'calibration_method': calibration_method,
         }
         self.results['topk_metrics'] = result
         return result
+
+    def _resolve_calibration_method(self, calibration_method: Optional[str]) -> Optional[str]:
+        methods = self.results.get('calibration_methods_used')
+        if methods is None:
+            methods = list(self.results.get('calibration_methods_stats', {}))
+
+        if not methods:
+            if calibration_method is not None:
+                raise ValueError(
+                    f"Calibration method {calibration_method!r} is unavailable because "
+                    "this experiment contains no per-method results."
+                )
+            return None
+
+        selected_method = calibration_method if calibration_method is not None else methods[0]
+        if selected_method not in methods:
+            raise ValueError(
+                f"Unknown calibration method {calibration_method!r}. "
+                f"Available methods: {', '.join(methods)}"
+            )
+
+        iteration_results = self.results.get(
+            'fold_results', self.results.get('iteration_results', [])
+        )
+        missing_folds = [
+            iter_result.get('fold', index + 1)
+            for index, iter_result in enumerate(iteration_results)
+            if selected_method not in iter_result.get('calibration_methods', {})
+        ]
+        if missing_folds:
+            raise ValueError(
+                f"Calibration method {selected_method!r} has no results for "
+                f"fold(s) {missing_folds}."
+            )
+        return selected_method
 
     def compare_vectors(self,
                         iteration: int = 1,
@@ -5137,4 +5775,3 @@ class ExperimentRunner:
         print(f"  Effective samples:  {1 / np.sum(weights**2):.1f} (1/sum(w²))")
         print(f"  Gini coefficient:   {(np.sum(np.abs(weights[:, None] - weights[None, :]))) / (2 * len(weights) * np.sum(weights)):.4f}")
         print("="*70)
-
